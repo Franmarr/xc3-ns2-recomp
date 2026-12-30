@@ -634,10 +634,21 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     tf.depth_inverted = (e.net->flags & kDlssFlagDepthInverted) != 0;
     const bool game_ldr = (e.net->flags & kDlssFlagLdr) != 0;
     const bool game_auto_exp = (e.net->flags & kDlssFlagAutoExposure) != 0;
-    // XC3 runs tone-mapping before DLSS (kDlssFlagLdr set, RGBA8 output). In SDR, treat colour as non-linear LDR with
-    // auto-exposure off; when hdr_highlights_kept() promotes highlights > 1.0, keep HDR range so highlights are not clipped.
-    tf.hdr = !game_ldr || extras::hdr_highlights_kept();
-    tf.auto_exposure = !game_ldr || game_auto_exp;
+    // [dlss] hdr_input = auto (default) | on | off.
+    // DLSS 4.5 second-generation transformer models (Presets M and L) infer in linear/HDR space and draw horizontal
+    // black lines when fed colorBuffersHDR = false (the LDR flag XC3 sets because it tone-maps before DLSS).
+    // Matching xc2-ns2-recomp, under "auto" DLSS receives colorBuffersHDR = true + auto_exposure = true so Presets
+    // K, L, M and J work cleanly; FSR 3 keeps the game's LDR flag unless hdr_highlights_kept() promotes highlights.
+    static const int dlss_hdr_mode = [] {
+        std::string v = config_get_str("dlss", "hdr_input", "auto");
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v == "on" || v == "1" || v == "true") return 1;
+        if (v == "off" || v == "0" || v == "false") return 0;
+        return 2;   // auto
+    }();
+    const bool force_hdr = (dlss_hdr_mode == 1) || (dlss_hdr_mode == 2 && u == Upscaler::Dlss);
+    tf.hdr = force_hdr || !game_ldr || extras::hdr_highlights_kept();
+    tf.auto_exposure = force_hdr || !game_ldr || game_auto_exp;
     tf.pre_exposure = e.p.pre_exposure > 0.0f ? e.p.pre_exposure : 1.0f;
     tf.frame_ms = frame_ms;
     tf.sharpness = settings().sharpness;
@@ -701,6 +712,12 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     // scale (and bring an unscaled one up), so the upscaler writes the full output size.
     if (gpu::tex_gpu_attachment(out) && gpu::tex_scale_wanted(out) != gpu::tex_scale(out))
         gpu::tex_rescale(out, f, gpu::tex_scale_wanted(out), "the upscaler's output");
+    // Keep scene inputs in lockstep on the first frame after a live resolution/quality switch even if an auxiliary
+    // target was not bound as a render target yet on that frame (ported from xc2-ns2-recomp).
+    for (Texture* inp : {color, e->depth.get(), e->motion.get(), e->mask.get()}) {
+        if (inp && gpu::tex_gpu(inp) && std::fabs(gpu::tex_scale_wanted(inp) - gpu::tex_scale(inp)) >= 1e-4f)
+            gpu::tex_rescale(inp, f, gpu::tex_scale_wanted(inp), "the upscaler's input");
+    }
     if (extras::hdr_highlights_kept()) gpu::tex_promote_float(out, f, "the upscaler's output");   // the tone map's highlights above 1
     if (!gpu::tex_gpu(color) || !gpu::tex_gpu(out) || gpu::tex_is_depth(out)) {
         static bool told = false;
@@ -741,7 +758,10 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             // induces granular metallic-edge specular shimmer (especially on TAAU without ML de-aliasing).
             // TAAU uses exact Nyquist ratio_bias (0 at 1:1, negative only when upscaling); DLSS/FSR3 use -0.5 at
             // native AA and keep the full ratio_bias - 1.0 when upscaling (#79).
-            const float extra = (u == Upscaler::Taau) ? 0.0f : ((in_img.width >= out_img.width) ? -0.5f : -1.0f);
+            // Treat near-native rungs (e.g. XC3's 3828x2160 -> 3840x2160, >= 98% of output width) as native AA
+            // so auto_mip_bias does not thrash between -0.50 and -1.00 on 12 px dynamic-resolution steps.
+            const bool near_native = static_cast<uint64_t>(in_img.width) * 100u >= static_cast<uint64_t>(out_img.width) * 98u;
+            const float extra = (u == Upscaler::Taau) ? 0.0f : (near_native ? -0.5f : -1.0f);
             const float raw = ratio_bias + extra;
             want_bias = std::clamp(std::round(raw * 4.0f) * 0.25f, -3.0f, 0.0f);
         }

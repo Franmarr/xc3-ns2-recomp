@@ -1600,6 +1600,12 @@ void cap_note_gfx_vb_subpage(Mirror* m, uint64_t lo, uint64_t hi) {
 }  // namespace
 
 BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool gfx_no_wb, bool is_vertex) {
+    // Fast-path >64 MiB escapes (XC3 binds whole-pool ranges ~550x/frame): avoid a wasted resolve_in_pool(..., false) +
+    // mirror_for + plan_bind before falling back to resolve_in_pool(..., true).
+    if (size > kMaxBindPages * kPageBytes) {
+        g_cap_esc[kEscBig]++;
+        return resolve_in_pool(gpu_address, size, nullptr, nullptr, nullptr, true);
+    }
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
     uint64_t poff = 0;
@@ -1728,7 +1734,7 @@ std::shared_ptr<void> mirror_capture_take() {
     int64_t poll_ns = 0, copy_ns = 0;
     for (Mirror* mp : g_mirrors) {
         Mirror& m = *mp;
-        if (!m.ww || !mem::ww::region_is_vamm(m.ww)) continue;   // heap pools: the replay (their pages must be armed again)
+        if (!m.ww || !mem::ww::region_is_vamm(m.ww) || !mem::ww::region_has_armed(m.ww)) continue;   // skip heap & idle mirrors lock-free
         pages.clear();
         const auto tp0 = std::chrono::steady_clock::now();
         mem::ww::capture_poll(m.ww, pages);

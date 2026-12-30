@@ -49,6 +49,7 @@ void take_written(Region* r, std::vector<uint64_t>& out);
 // thread: take_written no longer polls VAMM regions (it still returns pages release_written gave back).
 void set_capture_owns_vamm(bool on);
 bool region_is_vamm(const Region* r);
+bool region_has_armed(const Region* r);
 // Any thread: appends the armed pages the CPU wrote since the last poll (and resets their watch, so a write from now on is seen by the next
 // poll). The pages STAY armed and valid: the caller copies their bytes now and keeps the copy current. A reservation that cannot be queried
 // (unmapped) drops its armed pages the old way (written, not valid) instead of appending them.

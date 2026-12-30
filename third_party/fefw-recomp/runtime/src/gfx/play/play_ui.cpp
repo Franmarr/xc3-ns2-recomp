@@ -212,10 +212,23 @@ constexpr const char* kGame3dUpEn[] = {
 };
 constexpr int kGame3dUpCount = static_cast<int>(sizeof kGame3dUpZh / sizeof kGame3dUpZh[0]);
 
-// DLSS models offered in F1. L / M stay ini-only (Default picks them where they apply; on DLAA they drew black lines).
-constexpr const char* kDlssPresetKeys[] = {"default", "K", "J"};
-constexpr const char* kDlssPresetZh[] = {"默认 (由驱动按模式选择)", "模型 K (Transformer，推荐)", "模型 J (Transformer，拖影更少)"};
-constexpr const char* kDlssPresetEn[] = {"Default (driver picks per mode)", "Model K (transformer, recommended)", "Model J (transformer, less ghosting)"};
+// DLSS models offered in F1: Default lets the driver pick per mode; K/J are DLSS 4 transformer models;
+// M/L are DLSS 4.5 second-generation transformer models (paired with [dlss] hdr_input = auto for linear/HDR input).
+constexpr const char* kDlssPresetKeys[] = {"default", "K", "M", "L", "J"};
+constexpr const char* kDlssPresetZh[] = {
+    "默认 (由驱动按模式选择)",
+    "模型 K (DLSS 4 Transformer，稳定)",
+    "模型 M (DLSS 4.5，锐利/较快)",
+    "模型 L (DLSS 4.5，最锐利/较重)",
+    "模型 J (DLSS 4 Transformer，拖影更少)",
+};
+constexpr const char* kDlssPresetEn[] = {
+    "Default (driver picks per mode)",
+    "Model K (DLSS 4 transformer, stable)",
+    "Model M (DLSS 4.5, sharp / fast)",
+    "Model L (DLSS 4.5, sharpest / heavy)",
+    "Model J (DLSS 4 transformer, less ghosting)",
+};
 constexpr int kDlssPresetCount = static_cast<int>(sizeof kDlssPresetKeys / sizeof kDlssPresetKeys[0]);
 
 int dlss_preset_index(const std::string& k) {
@@ -1198,9 +1211,9 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             }
             int pidx = dlss_preset_index(g3d.dlss_preset);
             if (card_choice("dlss_preset", "DLSS 模型", "DLSS model",
-                            "DLSS 使用的 AI 模型（实时切换）。默认 = 驱动按模式自动选择；K 是 Transformer 模型，画质最好；J 拖影更少但更闪。",
-                            "Which AI model DLSS uses (applies live). Default lets the driver choose per mode; K is the transformer model and "
-                            "looks best; J ghosts less but flickers more.",
+                            "DLSS 使用的 AI 模型（实时切换）。默认 = 驱动按模式选择；K 稳定；M/L 为 DLSS 4.5 新模型（M 更快、L 更锐利）；J 拖影更少。",
+                            "Which AI model DLSS uses (applies live). Default lets the driver pick per mode; K is stable; M and L are DLSS 4.5 "
+                            "models (M is faster, L is sharpest); J ghosts less.",
                             &pidx, kDlssPresetZh, kDlssPresetEn, kDlssPresetCount, false, true)) {
                 g3d.dlss_preset = kDlssPresetKeys[pidx];
                 mark(p);

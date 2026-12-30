@@ -139,14 +139,13 @@ const char* dlss_preset_label(sl::DLSSPreset p) {
         default: return "default";
     }
 }
-// The model a mode actually gets (options()): L / M only reach Performance and Ultra Performance.
+// The model a mode actually gets (options()): explicit J/K/L/M apply to every mode (with HDR input enabled for DLSS 4.5
+// L/M compatibility); Default lets the driver pick per mode, except a Performance / Ultra Performance mode that also sees
+// near-native input falls back to K under Default.
 std::string dlss_preset_in_mode(sl::DLSSMode m, bool native_input) {
     const sl::DLSSPreset p = dlss_preset_now();
-    const bool lm = p == sl::DLSSPreset::ePresetL || p == sl::DLSSPreset::ePresetM;
     const bool perf = m == sl::DLSSMode::eMaxPerformance || m == sl::DLSSMode::eUltraPerformance;
-    if (native_input && perf && (lm || p == sl::DLSSPreset::eDefault)) return "K (this output also gets native-size input)";
-    if (lm && m != sl::DLSSMode::eMaxPerformance && m != sl::DLSSMode::eUltraPerformance)
-        return std::string("default (") + dlss_preset_label(p) + " is for Performance / Ultra Performance only)";
+    if (native_input && perf && p == sl::DLSSPreset::eDefault) return "K (this output also gets native-size input)";
     return dlss_preset_label(p);
 }
 
@@ -173,29 +172,34 @@ public:
         const sl::ViewportHandle vp(framegen_dlss() ? 1u : 0u);
         sl::FrameToken* frame = static_cast<sl::FrameToken*>(sl_frame_token());
         if (!frame) return fail("slGetNewFrameToken");
-        // The mode: kept while the input size stays in its dynamic range (the game may change its render size per frame), else the one
-        // whose scale is nearest the actual ratio and whose range holds the input (DLAA at the same size).
+        // The mode: kept while the input size stays in its dynamic range AND matches its scale tier (do not stay stuck in
+        // Performance/Ultra Performance after a 1080p menu/transition frame once gameplay returns to near-native/Quality!).
         const bool same_out = f.out.width == last_out_.width && f.out.height == last_out_.height;
         const bool same_color = f.hdr == last_hdr_ && f.auto_exposure == last_auto_exp_;
-        // A kept Performance / Ultra Performance mode can be fed an input at the output size, and model M, NVIDIA's default there, draws rows of
-        // black lines on it. Once that can happen, those modes get K.
+        const double r = f.render.width ? static_cast<double>(f.out.width) / static_cast<double>(f.render.width) : 1.0;
+        const bool exact_native = f.render.width == f.out.width && f.render.height == f.out.height;
+        const bool near_native = exact_native || r < 1.02;   // includes XC3's 3828x2160 -> 3840x2160 rung
         if (!same_out) native_input_ = false;
-        const bool first_native = !native_input_ && f.render.width == f.out.width && f.render.height == f.out.height;
+        const bool first_native = !native_input_ && near_native;
         native_input_ = native_input_ || first_native;
         const bool perf_mode = last_mode_ == sl::DLSSMode::eMaxPerformance || last_mode_ == sl::DLSSMode::eUltraPerformance;
+        // Re-select mode when a wide-range mode (Performance/Balanced) receives a much higher-res frame so 4K native/Quality
+        // gameplay returns to DLAA / UltraQuality / Quality instead of running under Performance forever.
+        const bool mode_stale = (exact_native && last_mode_ != sl::DLSSMode::eDLAA) ||
+                                (perf_mode && r < 1.35) ||
+                                (last_mode_ == sl::DLSSMode::eBalanced && r < 1.10);
         const uint32_t epoch = g_dlss_preset_epoch.load(std::memory_order_acquire);
         const bool re_preset = epoch != preset_epoch_ || (first_native && perf_mode);
-        if (re_preset && last_mode_ != sl::DLSSMode::eCount && same_out && same_color && in_range(range_, f.render)) {   // [dlss] preset changed live, or the first native input
+        if (re_preset && !mode_stale && last_mode_ != sl::DLSSMode::eCount && same_out && same_color && in_range(range_, f.render)) {   // [dlss] preset changed live, or the first native input
             preset_epoch_ = epoch;
             if (s.set_options(vp, options(last_mode_, f.out, f.hdr, f.auto_exposure, native_input_)) != sl::Result::eOk) return fail("slDLSSSetOptions");
             NXLOG_I(kTag, "%s: model preset %s (mode %s)", name(), dlss_preset_in_mode(last_mode_, native_input_).c_str(), mode_name(last_mode_));
         }
-        if (!same_out || !same_color || !in_range(range_, f.render)) {
+        if (!same_out || !same_color || !in_range(range_, f.render) || mode_stale) {
             preset_epoch_ = epoch;
             sl::DLSSMode m = sl::DLSSMode::eDLAA;
             Range rg{f.out.width, f.out.height, f.out.width, f.out.height};
-            const double r = static_cast<double>(f.out.width) / static_cast<double>(f.render.width);
-            const bool searched = !dlaa_ && r >= 1.01;
+            const bool searched = !dlaa_ && (!exact_native || r >= 1.01);
             if (searched) {
                 static constexpr struct { sl::DLSSMode m; double scale; } kModes[] = {
                     {sl::DLSSMode::eUltraQuality, 1.3}, {sl::DLSSMode::eMaxQuality, 1.5}, {sl::DLSSMode::eBalanced, 1.0 / 0.58},
@@ -306,12 +310,11 @@ private:
         o.outputHeight = out.height;
         o.colorBuffersHDR = hdr ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         o.useAutoExposure = auto_exposure ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-        // J and K go to every mode. L and M are the Ultra Performance / Performance models: on DLAA at 4K they drew rows of black lines
-        // across the picture and cost frame time (2026-11-22, RTX 5090), so they apply to those two modes only and the rest keep default.
+        // Apply the user's explicit model preset (J, K, L, M) across all modes when requested. Under Default, let the driver
+        // pick per mode, except guard a kept Performance / Ultra Performance mode that also receives near-native input with K.
         const sl::DLSSPreset p = dlss_preset_now();
-        if (p == sl::DLSSPreset::ePresetL || p == sl::DLSSPreset::ePresetM) o.performancePreset = o.ultraPerformancePreset = p;
-        else o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset = o.ultraQualityPreset = p;
-        if (native_input && p != sl::DLSSPreset::ePresetJ) o.performancePreset = o.ultraPerformancePreset = sl::DLSSPreset::ePresetK;
+        o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset = o.ultraQualityPreset = p;
+        if (native_input && p == sl::DLSSPreset::eDefault) o.performancePreset = o.ultraPerformancePreset = sl::DLSSPreset::ePresetK;
         return o;
     }
     static bool range_for(Sl& s, sl::DLSSMode m, VkExtent2D out, bool hdr, bool auto_exposure, Range* r) {

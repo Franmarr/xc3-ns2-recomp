@@ -65,16 +65,22 @@ void pool_unregister(MemoryPool* p) {
 // the same few pools thousands of times a frame, and the map walk under the shared lock was ~7 % of its time (rt agent, notes/rt.md).
 // A pool's gpu_base and size are set before it is registered and never change. [nvn] pool_cache (default on).
 PoolHit pool_lookup(uint64_t gpu_address) {
-    // direct mapped by the address's MiB (the survey's page-keyed cache, notes/survey-perf.md #6): one compare on a hit
+    // 1-slot MRU check + 512-way MiB-indexed direct-mapped cache: eliminates slot aliasing across XC3's multi-hundred-MiB
+    // pools (327 MiB + 716 MiB) and avoids shared_lock + std::map::upper_bound on ~10k lookups/frame.
     struct Hit { uint64_t lo = 0, len = 0; MemoryPool* p = nullptr; };
-    constexpr size_t kWays = 64;
+    constexpr size_t kWays = 512;
     thread_local uint64_t c_gen = ~0ull;
+    thread_local Hit c_last;
     thread_local Hit c_hit[kWays];
     static const bool cache_on = nxrt::config_get_bool("nvn", "pool_cache", true);
     static const bool check = nxrt::config_get_bool("nvn", "rt_check", false);   // [nvn] rt_check: the map gives the same pool
-    Hit& slot = c_hit[(gpu_address >> 20) % kWays];
-    if (cache_on && c_gen == g_pool_gen.load(std::memory_order_acquire))
-        if (const Hit& h = slot; gpu_address - h.lo < h.len) {
+    if (cache_on && c_gen == g_pool_gen.load(std::memory_order_acquire)) {
+        if (gpu_address - c_last.lo < c_last.len) {
+            if (!check) return {c_last.p, gpu_address - c_last.lo};
+        }
+        const Hit& h = c_hit[(gpu_address >> 20) & (kWays - 1)];
+        if (gpu_address - h.lo < h.len) {
+            c_last = h;
             if (check) {
                 std::shared_lock<std::shared_mutex> lk(g_pool_mu);
                 auto it = g_pools.upper_bound(gpu_address);
@@ -84,6 +90,7 @@ PoolHit pool_lookup(uint64_t gpu_address) {
             }
             return {h.p, gpu_address - h.lo};
         }
+    }
     std::shared_lock<std::shared_mutex> lk(g_pool_mu);
     auto it = g_pools.upper_bound(gpu_address);
     if (it == g_pools.begin()) return {};
@@ -94,9 +101,12 @@ PoolHit pool_lookup(uint64_t gpu_address) {
         const uint64_t gen = g_pool_gen.load(std::memory_order_relaxed);   // under the lock: the map as of this generation
         if (gen != c_gen) {
             for (Hit& h : c_hit) h = Hit();
+            c_last = Hit();
             c_gen = gen;
         }
-        slot = {p->gpu_base, p->size, p};
+        const Hit nh{p->gpu_base, p->size, p};
+        c_hit[(gpu_address >> 20) & (kWays - 1)] = nh;
+        c_last = nh;
     }
     return {p, gpu_address - p->gpu_base};
 }

@@ -51,6 +51,7 @@ struct Region {
     std::unique_ptr<std::atomic<uint16_t>[]> releasing;   // per page: releasers that saw it armed and have not finished its VirtualProtect (release_page)
     uint64_t armed_lo = UINT64_MAX;   // conservative word range [armed_lo, armed_hi] containing all armed bits (protected by ExclusiveLock)
     uint64_t armed_hi = 0;
+    std::atomic<bool> has_armed{false};   // lock-free hint for capture_poll callers to skip unarmed mirrors without taking ExclusiveLock
     bool vamm = false;
 };
 
@@ -99,6 +100,13 @@ bool os_write_overlaps(uint64_t lo, uint64_t hi) {
 // [memory] ww_gap_words (default 16 = 4 MiB, clamped 0..256): empty 64-page bitmap words bridged per GetWriteWatch span (REP-04).
 uint64_t ww_gap_words() {
     static const uint64_t gap = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("memory", "ww_gap_words", 16), 0, 256));
+    return gap;
+}
+
+// [memory] ww_capture_gap_words (default 256 = 64 MiB, clamped 0..4096): wider gap bridge for capture_poll() on VAMM regions
+// owned exclusively by mirror_capture, collapsing sparse multi-hundred-MiB pools into 1-2 GetWriteWatch syscalls per frame.
+uint64_t ww_capture_gap_words() {
+    static const uint64_t gap = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("memory", "ww_capture_gap_words", 256), 0, 4096));
     return gap;
 }
 
@@ -416,13 +424,17 @@ void poll_write_watch(Region* r) {
         r->written[pg >> 6].fetch_or(b, std::memory_order_acq_rel);
         ++local_hits;
     };
-    if (r->armed_lo > r->armed_hi || r->nwords == 0) return;
+    if (r->armed_lo > r->armed_hi || r->nwords == 0) {
+        r->has_armed.store(false, std::memory_order_release);
+        return;
+    }
     uint64_t w_first = r->armed_lo;
     const uint64_t w_cap = std::min(r->armed_hi, r->nwords - 1);
     while (w_first <= w_cap && !r->prot[w_first].load(std::memory_order_relaxed)) ++w_first;
     if (w_first > w_cap) {
         r->armed_lo = UINT64_MAX;
         r->armed_hi = 0;
+        r->has_armed.store(false, std::memory_order_release);
         return;
     }
     uint64_t w_last = w_cap;
@@ -652,6 +664,7 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
         const uint64_t aw0 = first >> 6, aw1 = (first + count - 1) >> 6;
         if (aw0 < r->armed_lo) r->armed_lo = aw0;
         if (aw1 > r->armed_hi) r->armed_hi = aw1;
+        r->has_armed.store(true, std::memory_order_release);
         return true;
     }
     // Under the exclusive lock no fault is handled until both bits and protection are in place; a write that faults meanwhile waits and
@@ -667,6 +680,7 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
     const uint64_t aw0 = first >> 6, aw1 = (first + count - 1) >> 6;
     if (aw0 < r->armed_lo) r->armed_lo = aw0;
     if (aw1 > r->armed_hi) r->armed_hi = aw1;
+    r->has_armed.store(true, std::memory_order_release);
     return true;
 }
 
@@ -752,18 +766,24 @@ std::atomic<uint64_t> g_cap_forgot{0}, g_cap_pollfail{0};
 void capture_stats(uint64_t* f, uint64_t* p) { *f = g_cap_forgot.exchange(0); *p = g_cap_pollfail.exchange(0); }
 void set_capture_owns_vamm(bool on) { g_capture_owns_vamm.store(on); }
 bool region_is_vamm(const Region* r) { return r && r->vamm; }
+bool region_has_armed(const Region* r) { return r && r->has_armed.load(std::memory_order_acquire); }
 
 void capture_poll(Region* r, std::vector<uint64_t>& out) {
     if (!r || !r->vamm) return;
+    if (!r->has_armed.load(std::memory_order_acquire)) return;
     static thread_local std::vector<PVOID> addrs(4096);
     ExclusiveLock lk(r);
-    if (r->armed_lo > r->armed_hi || r->nwords == 0) return;
+    if (r->armed_lo > r->armed_hi || r->nwords == 0) {
+        r->has_armed.store(false, std::memory_order_release);
+        return;
+    }
     uint64_t w_first = r->armed_lo;
     const uint64_t w_cap = std::min(r->armed_hi, r->nwords - 1);
     while (w_first <= w_cap && !r->prot[w_first].load(std::memory_order_relaxed)) ++w_first;
     if (w_first > w_cap) {
         r->armed_lo = UINT64_MAX;
         r->armed_hi = 0;
+        r->has_armed.store(false, std::memory_order_release);
         return;
     }
     uint64_t w_last = w_cap;
@@ -774,17 +794,17 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
     // Same switch as poll_write_watch above ([mem] ww_span).
     static const bool span_enabled = nxrt::config_get_bool("memory", "ww_span", true);
     if (span_enabled) {
-    // Coalesce armed words across gaps <= ww_gap_words() (default 16 words = 4 MiB) to reduce GetWriteWatch syscalls (REP-04).
-    const uint64_t max_gap_words = ww_gap_words();
+    // Coalesce armed words across gaps <= ww_capture_gap_words() (default 256 words = 64 MiB) to minimise GetWriteWatch syscalls.
+    const uint64_t max_gap_words = ww_capture_gap_words();
     bool span_ok = true;
     for (uint64_t w0 = w_first; w0 <= w_last && span_ok;) {
-        const uint64_t first_bits = r->prot[w0].load(std::memory_order_acquire);
+        const uint64_t first_bits = r->prot[w0].load(std::memory_order_relaxed);
         if (!first_bits) { ++w0; continue; }
         uint64_t w1 = w0;
         uint64_t last_bits = first_bits;
         uint64_t gap = 0;
         for (uint64_t w = w0 + 1; w <= w_last; ++w) {
-            const uint64_t nb = r->prot[w].load(std::memory_order_acquire);
+            const uint64_t nb = r->prot[w].load(std::memory_order_relaxed);
             if (nb) { w1 = w; last_bits = nb; gap = 0; }
             else if (++gap > max_gap_words) break;
         }
@@ -800,9 +820,12 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
                 span_ok = false;
                 break;
             }
-            for (ULONG_PTR i = 0; i < count; ++i) {
-                const uint64_t pg = (reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage;
-                if (pg < r->npages && test(r->prot.get(), pg)) out.push_back(pg);
+            if (count) {
+                out.reserve(out.size() + static_cast<size_t>(count));
+                for (ULONG_PTR i = 0; i < count; ++i) {
+                    const uint64_t pg = (reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage;
+                    if (pg < r->npages && (r->prot[pg >> 6].load(std::memory_order_relaxed) & bit(pg))) out.push_back(pg);
+                }
             }
             if (count < addrs.size()) break;
             const uint64_t last_addr = reinterpret_cast<uint64_t>(addrs[count - 1]);
