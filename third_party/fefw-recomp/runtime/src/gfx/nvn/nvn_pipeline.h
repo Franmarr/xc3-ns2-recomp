@@ -135,6 +135,9 @@ bool fs_int_outputs_available(const ShaderInfo* fs);
 // (GraphicsKey::tess); null = no such stage. False on a Vulkan error.
 struct StageModules { VkShaderModule m[5] = {}; };
 bool resolve_stage_modules(const GraphicsKey& key, StageModules* out);
+// Lock-and-lookup-only fast path: fills *out and returns true iff every needed stage module is already cached
+// (zero SPIR-V patching, zero vkCreateShaderModule calls). Safe to call on the render thread without stalling.
+bool resolve_stage_modules_cached(const GraphicsKey& key, StageModules* out);
 // The vertex inputs the vertex shader declares as floats that this key feeds with integer attributes (the shader module is then a patched variant).
 std::vector<SpvIntSlot> key_int_slots(const GraphicsKey& key);
 // The dynamic state list every graphics pipeline and pipeline library uses.
@@ -263,6 +266,9 @@ struct GplStats {
     uint64_t prebuild_jobs = 0, prebuild_run = 0;    // key-file keys whose parts were queued, run
     double link_ms = 0, draw_part_ms = 0, wait_ms = 0, worker_ms = 0;
 };
+// True when active deferred on-screen draws are waiting on g_exact_q shader-part compiles: speculative background
+// workers (nvn-prewarm, nvn-gpl-up) yield briefly so they do not contend for the driver's pipeline cache lock.
+bool gpl_has_urgent_work();
 GplStats gpl_stats();
 void set_compile_thread_priority(bool background = true);                                  // [nvn] compile_priority for the threads that build pipelines in the background
 

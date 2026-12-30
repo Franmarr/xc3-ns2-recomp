@@ -123,9 +123,31 @@ GplStats g_stats;
 uint64_t g_logged_sig = 0;
 int g_fail_streak = 0;
 int g_running = 0;                         // jobs being built by the workers right now
+int g_urgent_running = 0;                  // g_exact_q jobs currently executing on workers
+std::atomic<uint32_t> g_urgent_active{0};  // g_exact_q.size() + g_urgent_running, read lock-free by prewarm/upgrade workers
 
 // Tells the overlay how much shader work is waiting (queued + running). Caller holds g_mu.
-void publish_backlog_locked() { nxrt::gfx::set_shader_backlog(static_cast<int>(g_exact_q.size() + g_hot_q.size() + g_pre_q.size() + g_cold_q.size() + g_up_q.size()) + g_running + g_up_running); }
+void publish_backlog_locked() {
+    g_urgent_active.store(static_cast<uint32_t>(g_exact_q.size()) + static_cast<uint32_t>(g_urgent_running), std::memory_order_release);
+    nxrt::gfx::set_shader_backlog(static_cast<int>(g_exact_q.size() + g_hot_q.size() + g_pre_q.size() + g_cold_q.size() + g_up_q.size()) + g_running + g_up_running);
+}
+
+void set_urgent_compile_priority(bool urgent) {
+#if defined(_WIN32)
+    if (urgent) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        THREAD_POWER_THROTTLING_STATE st = {};
+        st.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+        st.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+        st.StateMask = 0;
+        SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &st, sizeof st);
+    } else {
+        set_compile_thread_priority(true);
+    }
+#else
+    (void)urgent;
+#endif
+}
 
 thread_local const GraphicsKey* t_link_key = nullptr;      // the draw being linked on this thread, for the log line of a slow part
 
@@ -514,10 +536,17 @@ void run_job(const Job& j) {
 void worker_main() {
     log_set_thread_name("nvn-gpl");
     set_compile_thread_priority();
+    bool thread_urgent = false;
     for (;;) {
         Job j;
         {
             std::unique_lock<std::mutex> lk(g_mu);
+            if (thread_urgent && g_exact_q.empty()) {
+                lk.unlock();
+                set_urgent_compile_priority(false);
+                thread_urgent = false;
+                lk.lock();
+            }
             if (!ab_pause_on()) {
                 g_cv.wait(lk, [] { return g_stop || !g_exact_q.empty() || !g_hot_q.empty() || !g_pre_q.empty() || (g_cold && !g_cold_q.empty()); });
                 if (g_stop) return;
@@ -529,14 +558,24 @@ void worker_main() {
                 }
             }
             if (!g_exact_q.empty() || (g_hot_q.empty() && !g_pre_q.empty())) {
-                auto& q = !g_exact_q.empty() ? g_exact_q : g_pre_q;
+                const bool is_urgent = !g_exact_q.empty();
+                auto& q = is_urgent ? g_exact_q : g_pre_q;
                 std::function<void()> fn = std::move(q.front());
                 q.pop_front();
                 ++g_running;
+                if (is_urgent) ++g_urgent_running;
                 publish_backlog_locked();
                 lk.unlock();
+                if (is_urgent && !thread_urgent) {
+                    set_urgent_compile_priority(true);
+                    thread_urgent = true;
+                } else if (!is_urgent && thread_urgent) {
+                    set_urgent_compile_priority(false);
+                    thread_urgent = false;
+                }
                 fn();
                 lk.lock();
+                if (is_urgent) --g_urgent_running;
                 --g_running;
                 publish_backlog_locked();
                 continue;
@@ -550,6 +589,10 @@ void worker_main() {
             }
             ++g_running;
             publish_backlog_locked();
+        }
+        if (thread_urgent) {
+            set_urgent_compile_priority(false);
+            thread_urgent = false;
         }
         run_job(j);
         {
@@ -567,8 +610,12 @@ void upgrade_main() {
         UpJob j;
         {
             std::unique_lock<std::mutex> lk(g_mu);
-            g_up_cv.wait(lk, [] { return g_stop || !g_up_q.empty(); });
-            if (g_stop) return;
+            for (;;) {
+                g_up_cv.wait(lk, [] { return g_stop || !g_up_q.empty(); });
+                if (g_stop) return;
+                if (!gpl_has_urgent_work()) break;
+                g_up_cv.wait_for(lk, std::chrono::milliseconds(10), [] { return g_stop; });
+            }
             j = std::move(g_up_q.front());
             g_up_q.pop_front();
             ++g_up_running;
@@ -674,6 +721,10 @@ void set_compile_thread_priority(bool background) {
 #else
     (void)background;
 #endif
+}
+
+bool gpl_has_urgent_work() {
+    return g_urgent_active.load(std::memory_order_acquire) != 0;
 }
 
 bool gpl_active() {
@@ -822,17 +873,25 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
     bool blocked = false;                        // would have been deferred: counted when its shader parts were not ready
     if (defer) {
         const uint64_t kh = key.hash();
+        // Fast path: if all shader modules are already cached (no SPIR-V patching / vkCreateShaderModule needed),
+        // avoid deferring when their shader parts are already compiled in g_libs (eliminates unnecessary skipped draws
+        // on scene/map loads where shaders were prebuilt or already seen under another blend/attachment key).
+        StageModules cached_sm;
+        const bool have_cached_sm = resolve_stage_modules_cached(key, &cached_sm);
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_stop) {
-            bool found_sm = false;
-            bool sm_ok = false;
-            if (auto it = g_resolved_sm.find(kh); it != g_resolved_sm.end()) {
-                for (const ResolvedSm& e : it->second) {
-                    if (e.key == key) {
-                        sm = e.sm;
-                        sm_ok = e.ok;
-                        found_sm = true;
-                        break;
+            bool found_sm = have_cached_sm;
+            bool sm_ok = have_cached_sm;
+            if (have_cached_sm) sm = cached_sm;
+            if (!found_sm) {
+                if (auto it = g_resolved_sm.find(kh); it != g_resolved_sm.end()) {
+                    for (const ResolvedSm& e : it->second) {
+                        if (e.key == key) {
+                            sm = e.sm;
+                            sm_ok = e.ok;
+                            found_sm = true;
+                            break;
+                        }
                     }
                 }
             }

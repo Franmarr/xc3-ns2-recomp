@@ -205,6 +205,7 @@ constexpr size_t kCacheMax = 20;   // the game's dynamic-resolution ladder, plus
 
 struct History {
     Img img[2];
+    Img out;             // opaque (alpha = 1.0) copy written alongside history_out for blit_out()
     uint32_t cur = 0;    // the image the next pass writes
     bool valid = false;  // the other one holds a picture
     VkExtent2D size = {};
@@ -252,6 +253,7 @@ void destroy_images(NetGpu& n) {
     n.cache.clear();
     for (Img& i : n.hist.img)
         if (i.img) device().destroy_image(i.img);
+    if (n.hist.out.img) device().destroy_image(n.hist.out.img);
     for (Img& i : n.sdk)
         if (i.img) device().destroy_image(i.img);
     if (n.dump.img) device().destroy_image(n.dump.img);
@@ -734,7 +736,13 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         static const bool auto_mip_bias = config_get_bool("upscale", "auto_mip_bias", true);
         float want_bias = 0.0f;
         if (auto_mip_bias && u != Upscaler::Bilinear && in_img.width > 0 && out_img.width > 0) {
-            const float raw = std::log2(static_cast<float>(in_img.width) / static_cast<float>(out_img.width)) - 1.0f;
+            const float ratio_bias = std::log2(static_cast<float>(in_img.width) / static_cast<float>(out_img.width));
+            // At native 1:1 (in == out), applying -1.0 forces normal/gloss maps 1 mip sharper than Nyquist and
+            // induces granular metallic-edge specular shimmer (especially on TAAU without ML de-aliasing).
+            // TAAU uses exact Nyquist ratio_bias (0 at 1:1, negative only when upscaling); DLSS/FSR3 use -0.5 at
+            // native AA and keep the full ratio_bias - 1.0 when upscaling (#79).
+            const float extra = (u == Upscaler::Taau) ? 0.0f : ((in_img.width >= out_img.width) ? -0.5f : -1.0f);
+            const float raw = ratio_bias + extra;
             want_bias = std::clamp(std::round(raw * 4.0f) * 0.25f, -3.0f, 0.0f);
         }
         const float prev_bias = gfx::tuning().upscale_lod_bias.exchange(want_bias, std::memory_order_relaxed);
@@ -861,7 +869,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     extras::Taau* t = extras::Taau::get(device());
     if (!t) return;
     if (!ensure(n, h.img[0], out_img, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss history") ||
-        !ensure(n, h.img[1], out_img, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss history"))
+        !ensure(n, h.img[1], out_img, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss history") ||
+        !ensure(n, h.out, out_img, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss taau output"))
         return;
     if (h.size.width != out_img.width || h.size.height != out_img.height) {
         h.size = out_img;
@@ -873,16 +882,18 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     gpu::memory_barrier(f.cb);
     to_general(f, h.img[0]);
     to_general(f, h.img[1]);
+    to_general(f, h.out);
     Img& dst = h.img[h.cur];
     Img& src = h.img[h.cur ^ 1u];
     tf.history_in = src.img.view;
     tf.history_out = dst.img.view;
+    tf.out_color = h.out.img.view;
     tf.out = out_img;
     tf.reset = reset;
     tf.spatial = u == Upscaler::Bilinear;
     t->record(f.cb, set, tf);
     gpu::memory_barrier(f.cb);
-    blit_out(f, dst.img, out, ro);
+    blit_out(f, h.out.img, out, ro);
     h.cur ^= 1u;
     h.valid = !tf.spatial;
     n.sdk_valid = false;

@@ -214,8 +214,14 @@ void worker_main() {
         std::shared_ptr<Job> j;
         {
             std::unique_lock<std::mutex> lk(g_mu);
-            g_cv.wait(lk, [] { return g_stop || !g_queue.empty(); });
-            if (g_stop) return;
+            for (;;) {
+                g_cv.wait(lk, [] { return g_stop || !g_queue.empty(); });
+                if (g_stop) return;
+                // Yield speculative background prewarm while active on-screen draws are compiling on nvn-gpl,
+                // so prewarm does not hold the driver's VkPipelineCache lock and stall map/scene appearance.
+                if (!gpl_has_urgent_work()) break;
+                g_cv.wait_for(lk, std::chrono::milliseconds(10), [] { return g_stop; });
+            }
             j = std::move(g_queue.front());
             g_queue.pop_front();
             if (j->state != 0) continue;       // built already (it was moved ahead) or a draw took it over

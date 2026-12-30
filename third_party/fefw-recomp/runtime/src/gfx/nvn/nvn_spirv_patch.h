@@ -134,4 +134,16 @@ bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<
 // Propagates `flag = pred` at the end of the case body and guards the default block on `if (flag)`.
 bool spirv_fix_switch_fallthrough(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 
+// spirv_nan_safe_minmax (XC2 #249): the console's FMNMX returns the non-NaN operand and .SAT turns NaN into 0.
+// Translated SPIR-V emits GLSL.std.450 FMin / FMax / FClamp, whose result is undefined for a NaN operand, so some
+// drivers may drop the guard in max(0, sqrt(1 - x*x - y*y)) and leak NaN into colour targets. Rewrites
+// FMin/FMax/FClamp (37/40/43) to NMin/NMax/NClamp (79/80/81), keeping identical operands and module size.
+bool spirv_nan_safe_minmax(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
+// spirv_scale_screen_dither (XC2 #293): fragment shaders that sample a screen-space dither-mask atlas using
+// clip-space coordinates scaled by a guest-resolution UBO factor (4x4 dithered alpha on fur/hair/foliage) multiply
+// the tile coordinates by support_buffer.render_scale[0] so dither cells stay 1x1 physical pixel at every render scale.
+bool spirv_can_scale_screen_dither(const std::vector<uint32_t>& in);
+bool spirv_scale_screen_dither(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
 }  // namespace nxrt::nvn::be::gpu

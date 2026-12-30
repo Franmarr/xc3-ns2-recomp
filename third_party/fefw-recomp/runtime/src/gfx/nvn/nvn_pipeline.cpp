@@ -360,9 +360,24 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         if (logged.fetch_add(1) < 20)
             NXLOG_I(kTag, "frag_image_atomic_scale: patched fs %s to raw gl_FragCoord.xy", what ? what : "?");
     }
+    // [gfx] render_scale (XC2 #293): fragment shaders sampling a screen-space dither-mask atlas using clip-space
+    // coordinates scaled by a guest-resolution UBO factor multiply tile coordinates by support_buffer.render_scale[0]
+    // so dither cells stay 1x1 physical pixel at every render scale.
+    std::vector<uint32_t> with_scaled_dither;
+    if (spirv_scale_screen_dither(*code, with_scaled_dither)) {
+        code = &with_scaled_dither;
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 20)
+            NXLOG_I(kTag, "scale_screen_dither: patched fs %s with render_scale[0]", what ? what : "?");
+    }
     static const bool init_outputs = config_get_bool("nvn", "init_outputs", true);
     std::vector<uint32_t> initialised;
     if (init_outputs && spirv_init_outputs(*code, initialised)) code = &initialised;
+    // [nvn] nan_safe_minmax (default true, XC2 #249): rewrite GLSL.std.450 FMin/FMax/FClamp to NMin/NMax/NClamp so
+    // NaN operands are dropped like console FMNMX/.SAT.
+    static const bool nan_safe = config_get_bool("nvn", "nan_safe_minmax", true);
+    std::vector<uint32_t> with_nan_safe;
+    if (nan_safe && spirv_nan_safe_minmax(*code, with_nan_safe)) code = &with_nan_safe;
     static const bool fix_switch_ft = config_get_bool("nvn", "fix_switch_fallthrough", true);
     std::vector<uint32_t> with_switch_fix;
     if (fix_switch_ft && spirv_fix_switch_fallthrough(*code, with_switch_fix)) {
@@ -693,9 +708,20 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
     for (int st = 0; st < 6; ++st) {
         const ShaderInfo* s = stages[st];
         if (!s) continue;
+        // Fragment shaders patched by spirv_scale_screen_dither() (XC2 #293) read support_buffer.render_scale[0]
+        // even when the unpatched SPIR-V only declared support_buffer without referencing it in main().
+        bool force_support_buffer = false;
+        if (s->stage == ShaderStage::Fragment && !s->spirv.empty()) {
+            static std::unordered_map<const ShaderInfo*, bool> s_dither_scaled;
+            auto dit = s_dither_scaled.find(s);
+            if (dit == s_dither_scaled.end())
+                dit = s_dither_scaled.emplace(s, spirv_can_scale_screen_dither(s->spirv)).first;
+            force_support_buffer = dit->second;
+        }
         for (size_t i = 0; i < s->refl.bindings.size(); ++i) {
             const DescriptorBinding& b = s->refl.bindings[i];
-            if (!b.used || (b.set > 3 && b.set != kPoolSet)) continue;
+            const bool used = b.used || (force_support_buffer && b.nvn.source == NvnSource::SupportBuffer);
+            if (!used || (b.set > 3 && b.set != kPoolSet)) continue;
             pl.uses_support_buffer |= (b.nvn.source == NvnSource::SupportBuffer);
             const auto k = std::make_pair(b.set, b.binding);
             auto f = index.find(k);
@@ -1053,6 +1079,97 @@ bool resolve_stage_modules(const GraphicsKey& key, StageModules* out) {
         const ShaderInfo* s = key.tess[t];
         if (!s) continue;
         VkShaderModule m = (t == 1 && feeder == 4 && key.stage[1]) ? producer_module(s, key.stage[1], std::vector<SpvIntSlot>()) : shader_module(s);
+        if (!m) return false;
+        out->m[3 + t] = m;
+    }
+    return true;
+}
+
+static VkShaderModule shader_module_cached_locked(const ShaderInfo* s) {
+    if (!s) return VK_NULL_HANDLE;
+    auto it = g_modules.find(s);
+    return it != g_modules.end() ? it->second : VK_NULL_HANDLE;
+}
+
+static VkShaderModule producer_module_cached_locked(const ShaderInfo* producer, const ShaderInfo* consumer,
+                                                    const std::vector<SpvIntSlot>& ints = {}, uint32_t gs_topo = 0xffu) {
+    const std::vector<SpvOutputSlot> missing = missing_outputs(producer, consumer);
+    const bool check_gs = producer->stage == ShaderStage::Geometry && gs_topo != 0xffu;
+    if (missing.empty() && ints.empty() && !check_gs) return shader_module_cached_locked(producer);
+    std::vector<uint32_t> id;
+    for (const SpvOutputSlot& m : missing) id.push_back(m.location * 4 + static_cast<uint32_t>(m.type));
+    for (const SpvIntSlot& n : ints) id.push_back(0x80000000u | (n.location * 2 + (n.is_signed ? 1u : 0u)));
+    if (check_gs) id.push_back(0x40000000u | gs_topo);
+    auto it = g_variants.find({producer, id});
+    return it != g_variants.end() ? it->second : VK_NULL_HANDLE;
+}
+
+static VkShaderModule fragment_module_cached_locked(const GraphicsKey& key) {
+    const ShaderInfo* fs = key.stage[1];
+    if (!fs) return VK_NULL_HANDLE;
+    const bool want_int_out = !key.no_out && key.logic_op_enable && key_int_colour(key);
+    const uint32_t keep_mask = key.no_out ? 0u : active_color_mask(key);
+    const bool want_prune = !key.no_out && key.color_count > 0 && !key.dual_src &&
+                            fs_has_unattached_outputs(fs, keep_mask);
+    const bool want_uint_smp = key.uint_samplers != 0;
+
+    if (!want_prune && !want_uint_smp) {
+        if (key.no_out) {
+            auto it = g_no_out.find(fs);
+            return it != g_no_out.end() ? it->second.first : VK_NULL_HANDLE;
+        }
+        if (key.sdr_tone_map) return shader_module_cached_locked(fs);
+        if (want_int_out) {
+            auto it = g_int_out_mod.find(fs);
+            return it != g_int_out_mod.end() ? it->second : VK_NULL_HANDLE;
+        }
+        if (key.dual_src) {
+            auto it = g_dual_src.find(fs);
+            return it != g_dual_src.end() ? it->second : VK_NULL_HANDLE;
+        }
+        if (!extras::hdr_scene_active() || fs->spirv.size() > 65536) return shader_module_cached_locked(fs);
+        auto it = g_hdr_mod.find(fs);
+        return it != g_hdr_mod.end() ? it->second : VK_NULL_HANDLE;
+    }
+
+    std::vector<uint32_t> id;
+    const uint32_t flags = (key.no_out ? 1u : 0u) | (want_int_out ? 2u : 0u) | (key.dual_src ? 4u : 0u) |
+                           (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536 ? 8u : 0u);
+    if (flags) id.push_back(0x30000000u | flags);
+    if (want_prune) id.push_back(0x50000000u | keep_mask);
+    if (want_uint_smp) {
+        for (uint32_t i = 0; i < 64 && i < fs->refl.bindings.size(); ++i) {
+            if (!((key.uint_samplers >> i) & 1ull)) continue;
+            const DescriptorBinding& b = fs->refl.bindings[i];
+            id.push_back(0x20000000u | ((b.set & 0xffu) << 16) | (b.binding & 0xffffu));
+        }
+    }
+    if (id.empty()) return shader_module_cached_locked(fs);
+    auto it = g_variants.find({fs, id});
+    return it != g_variants.end() ? it->second : VK_NULL_HANDLE;
+}
+
+bool resolve_stage_modules_cached(const GraphicsKey& key, StageModules* out) {
+    *out = StageModules{};
+    if (key.xfb) return false;
+    const int feeder = key.stage[2] ? 2 : key.tess[1] ? 4 : 0;
+    const std::vector<SpvIntSlot> int_slots = key_int_slots(key);
+    std::lock_guard<std::recursive_mutex> lk(g_module_mu);
+    for (int i = 0; i < 3; ++i) {
+        if (!key.stage[i]) continue;
+        VkShaderModule m = (i == 2) ? producer_module_cached_locked(key.stage[2], (i == feeder && key.stage[1]) ? key.stage[1] : nullptr, {}, key.topology)
+                           : (i == feeder && key.stage[1]) ? producer_module_cached_locked(key.stage[i], key.stage[1], i == 0 ? int_slots : std::vector<SpvIntSlot>())
+                           : (i == 0 && !int_slots.empty()) ? producer_module_cached_locked(key.stage[i], nullptr, int_slots)
+                           : (i == 1) ? fragment_module_cached_locked(key)
+                                      : shader_module_cached_locked(key.stage[i]);
+        if (!m) return false;
+        out->m[i] = m;
+    }
+    for (int t = 0; t < 2; ++t) {
+        const ShaderInfo* s = key.tess[t];
+        if (!s) continue;
+        VkShaderModule m = (t == 1 && feeder == 4 && key.stage[1]) ? producer_module_cached_locked(s, key.stage[1], std::vector<SpvIntSlot>())
+                                                                   : shader_module_cached_locked(s);
         if (!m) return false;
         out->m[3 + t] = m;
     }
