@@ -39,6 +39,12 @@ set(NXRT_GAMES "xc3ns2" CACHE STRING "" FORCE)
 set(NXRT_TEST_GAME "xc3ns2" CACHE STRING "" FORCE)
 set(NXRT_RECOMP_INCLUDE "${FEFW}/recomp/include" CACHE PATH "")
 
+# BLD-01: enable CMPXCHG16B (-mcx16) across nxrt, nxrt_gfx, nxrt_game_xc3ns2_core, and xc3_rt.
+# Lifted code already requires +cx16, so this adds no CPU requirement and enables native 16-byte lock-free atomics.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X64")
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>)
+endif()
+
 # libvorbis (BSD-3): the movie player's sound (movie::AudioDecoder). The detection lives in the runtime's own
 # runtime/cmake/media_deps.cmake and nowhere else, so every tree that builds the runtime - this release project and the
 # bare development tree the tests use - gets the same answer from the same code. Set VCPKG_ROOT, or pass
@@ -91,4 +97,20 @@ target_link_options(xc3_rt PRIVATE /HIGHENTROPYVA:NO /DEBUG "/PDB:${CMAKE_CURREN
 option(NXRT_DLL_SYMBOLS "Link xc3_rt.dll with a PDB for the crash dump's offsets" OFF)
 if(NXRT_DLL_SYMBOLS)
     target_link_options(xc3_rt PRIVATE /DEBUG "/PDB:${CMAKE_CURRENT_BINARY_DIR}/xc3_rt.pdb")
+endif()
+
+# BLD-02: opt-in Clang ThinLTO across the 4 core runtime targets (default OFF for fast dev incremental links;
+# pass -DXC3_RUNTIME_THINLTO=ON with -DCMAKE_LINKER=lld-link for release/CI builds).
+option(XC3_RUNTIME_THINLTO "Build nxrt, nxrt_gfx, nxrt_game_xc3ns2_core and xc3_rt with Clang ThinLTO (-flto=thin)" OFF)
+if(XC3_RUNTIME_THINLTO)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "XC3_RUNTIME_THINLTO=ON requires Clang (clang-cl + lld-link)")
+    endif()
+    foreach(_lto_tgt IN ITEMS nxrt nxrt_gfx nxrt_game_xc3ns2_core xc3_rt)
+        if(TARGET ${_lto_tgt})
+            target_compile_options(${_lto_tgt} PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-flto=thin>)
+        endif()
+    endforeach()
+    target_link_options(xc3_rt PRIVATE /OPT:REF /OPT:ICF "/lldltocache:${CMAKE_CURRENT_BINARY_DIR}/thinlto-cache")
+    message(STATUS "xc3_rt: Clang ThinLTO enabled (nxrt, nxrt_gfx, nxrt_game_xc3ns2_core, xc3_rt)")
 endif()

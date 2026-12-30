@@ -1232,8 +1232,9 @@ std::string prepare_key(uint64_t programs) {
     char uuid[40];
     for (int i = 0; i < 16; ++i) std::snprintf(uuid + 2 * i, 3, "%02x", p.pipelineCacheUUID[i]);
     char b[512];
-    std::snprintf(b, sizeof b, "scheme=%d programs=%llu gpu=%s driver=%u api=%u cache=%s salt=%s", kPrepareScheme, static_cast<unsigned long long>(programs),
-                  p.deviceName, p.driverVersion, p.apiVersion, uuid, config_get_str("nvn", "spirv_salt", "").c_str());
+    const int nan_safe = config_get_bool("nvn", "nan_safe_minmax", true) ? 1 : 0;
+    std::snprintf(b, sizeof b, "scheme=%d programs=%llu gpu=%s driver=%u api=%u cache=%s salt=%s nan_safe=%d", kPrepareScheme, static_cast<unsigned long long>(programs),
+                  p.deviceName, p.driverVersion, p.apiVersion, uuid, config_get_str("nvn", "spirv_salt", "").c_str(), nan_safe);
     return b;
 }
 

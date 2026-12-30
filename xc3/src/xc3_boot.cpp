@@ -1269,7 +1269,7 @@ static uint64_t g_fps_main_base = 0;
 static void wait_render_sync_301(float elapsed, float step) {
     constexpr float tail = 0.0005f;
     const float seconds = step * 0.997f - elapsed - tail;
-    if (!(elapsed >= 0.0f && seconds > 0.0f && seconds <= 0.034f)) return;
+    if (!(elapsed >= 0.0f && seconds > 0.0f && seconds <= 0.068f)) return;
 
     struct Timer {
         HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
@@ -1283,6 +1283,65 @@ static void wait_render_sync_301(float elapsed, float step) {
     if (!due.QuadPart || !SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0)) return;
     // Bound the wait even if the timer fails to signal. The guest will poll again.
     WaitForSingleObject(timer.handle, static_cast<DWORD>(seconds * 1000.0f) + 2);
+}
+
+// XC3 Switch 2 Edition (3.0.0) vsync-period virtual override (main+0x1455cc0, vtable slot +0xc8 at data+0x1ac6ad0).
+// ml::DevGraphNx::renderSyncSys (main+0x1443310) busy-polls via BLR x8 at main+0x1443390 (lr=0x1443394, iv=*x21)
+// and main+0x144340c (lr=0x1443410, iv==0 -> 2*period) until elapsed (s8) exceeds period * iv * 0.997 (s9).
+// Returning exact 1/60f while sleeping the coarse remainder eliminates ~94% continuous busy-wait CPU load on `main`.
+static uint64_t g_xc3_sync_main_base = 0;
+
+static void host_vsync_period_xc3ns2(::Ctx *c) {
+    const uint64_t mb = g_xc3_sync_main_base;
+    const uint64_t lr = c->x[30];
+    const bool is_iv_path = (lr == mb + 0x1443394ull);
+    const bool is_2x_path = (lr == mb + 0x1443410ull);
+    if (is_iv_path || is_2x_path) {
+        int32_t iv = 2;
+        if (is_iv_path) {
+            const uint64_t iv_ptr = c->x[21];
+            if (iv_ptr && nxrt::mem::is_mapped(iv_ptr, 4)) {
+                int32_t v = 0;
+                std::memcpy(&v, reinterpret_cast<const void *>(iv_ptr), 4);
+                if (v >= 1 && v <= 4) iv = v;
+            }
+        }
+        const float step = (1.0f / 60.0f) * static_cast<float>(iv);
+        static std::atomic<bool> logged_once{false};
+        if (!logged_once.exchange(true, std::memory_order_relaxed)) {
+            NXLOG_I("xc3", "render_sync_sleep: active on XC3 main+0x1455cc0 (caller lr=main+0x%llx, iv=%d, step=%.2f ms)",
+                    static_cast<unsigned long long>(lr - mb), iv, static_cast<double>(step) * 1000.0);
+        }
+        wait_render_sync_301(c->v[8].f[0], step);
+    }
+    c->v[0].u64[0] = 0;
+    c->v[0].u64[1] = 0;
+    c->v[0].f[0] = 1.0f / 60.0f;
+}
+
+static void arm_xc3_render_sync_sleep(uint64_t main_base) {
+    if (!nxrt::config_get_bool("xc3", "render_sync_sleep", true)) {
+        NXLOG_I("xc3", "render_sync_sleep: disabled by [xc3] render_sync_sleep = false");
+        return;
+    }
+    const uint64_t fn_va = main_base + 0x1455cc0ull;
+    const uint64_t sync_va = main_base + 0x1443370ull;
+    if (!nxrt::mem::is_mapped(fn_va, 16) || !nxrt::mem::is_mapped(sync_va, 0xa0)) return;
+    uint32_t fn_op[4] = {};
+    std::memcpy(fn_op, reinterpret_cast<const void *>(fn_va), sizeof fn_op);
+    uint32_t op_370 = 0, op_37c = 0, op_390 = 0, op_40c = 0;
+    std::memcpy(&op_370, reinterpret_cast<const void *>(main_base + 0x1443370ull), 4);
+    std::memcpy(&op_37c, reinterpret_cast<const void *>(main_base + 0x144337cull), 4);
+    std::memcpy(&op_390, reinterpret_cast<const void *>(main_base + 0x1443390ull), 4);
+    std::memcpy(&op_40c, reinterpret_cast<const void *>(main_base + 0x144340cull), 4);
+    if (fn_op[0] != 0x52911128u || fn_op[1] != 0x72a79108u || fn_op[2] != 0x1e270100u || fn_op[3] != 0xd65f03c0u ||
+        op_370 != 0x52876c88u || op_37c != 0x72a7efe8u || op_390 != 0xd63f0100u || op_40c != 0xd63f0100u) {
+        NXLOG_I("xc3", "render_sync_sleep: main binary fingerprint differs; hook skipped");
+        return;
+    }
+    g_xc3_sync_main_base = main_base;
+    nxrt::fn_register(fn_va, host_vsync_period_xc3ns2);
+    NXLOG_I("xc3", "render_sync_sleep: armed on XC3 vsync-period virtual main+0x1455cc0 (renderSyncSys main+0x1443310)");
 }
 
 // Retail 3.0.1 vsync-period virtual override (main+0xba1320, vtable slot +0xc8 at main+0xe62780; zero direct BL callers).
@@ -1543,6 +1602,10 @@ static void arm_xc3_nvn_defaults() {
     // went over the CPU's next-frame words and the waterfall mist blinked (nvn_replay.cpp, [nvn] mirror_gfx_storage_writeback).
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
     if (!nxrt::config_has("nvn", "early_fragment_tests")) nxrt::config_set("nvn", "early_fragment_tests", "early");
+    // Avoid saturating 6-core CPUs on boot by compiling all ~19k full-game pipeline keys speculatively;
+    // queue recorded keys when the game sets their shaders instead and skip speculative cold GPL compiles.
+    if (!nxrt::config_has("nvn", "prewarm_boot")) nxrt::config_set("nvn", "prewarm_boot", "0");
+    if (!nxrt::config_has("nvn", "gpl_cold")) nxrt::config_set("nvn", "gpl_cold", "0");
     NXLOG_I("xc3", "present_ahead = %s (auto = 1 while [nvn] mirror_capture is on, else 0; [nvn] present_ahead overrides this default)",
             nxrt::config_get_str("nvn", "present_ahead", "").c_str());
 }
@@ -3910,6 +3973,7 @@ int main(int argc, char **argv) {
     // without a re-lift: both site addresses are already in build\sites-main.txt (HANDOVER 19.9, step P3).
     arm_xc3_nvn_defaults();
     arm_engine_scale(main_base);
+    arm_xc3_render_sync_sleep(main_base);
     if (!xc3_main_sites_enabled()) {
         NXLOG_W("boot", "XC3 main-relative hooks and probes are NOT armed (XC1 DE main differs; set XC3_ARM_XC3_MAIN_SITES to force)");
     } else {   // closed after the XC3_TRACE_LAUNCHER block below; body left unindented to keep the diff against XC3 readable

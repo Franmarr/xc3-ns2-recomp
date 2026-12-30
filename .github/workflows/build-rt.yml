@@ -124,6 +124,13 @@ jobs:
           if (-not $stamp) { $stamp = 'unknown' }
           $stamp = $stamp.Trim()
           Write-Host "Build stamp: $stamp"
+          $ltoArgs = @()
+          if ((Get-Command lld-link -ErrorAction SilentlyContinue) -and (Get-Command llvm-lib -ErrorAction SilentlyContinue)) {
+            Write-Host "lld-link + llvm-lib found: enabling Clang ThinLTO"
+            $ltoArgs = @('-DXC3_RUNTIME_THINLTO=ON', '-DCMAKE_LINKER=lld-link', '-DCMAKE_AR=llvm-lib')
+          } else {
+            Write-Host "lld-link or llvm-lib not found: building without ThinLTO"
+          }
           cmake -S "$env:GITHUB_WORKSPACE/xc3/release" -B "$env:GITHUB_WORKSPACE/build/xc3-rt" -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=clang-cl `
@@ -133,7 +140,8 @@ jobs:
             "-DFETCHCONTENT_BASE_DIR=$deps" `
             "-DNXRT_VORBIS_ROOT=C:/vcpkg/installed/x64-windows-static" `
             "-DNXRT_LIBVPX_ROOT=C:/vcpkg/installed/x64-windows-static" `
-            "-DNXRT_FFMPEG_DIR=$ffDir"
+            "-DNXRT_FFMPEG_DIR=$ffDir" `
+            @ltoArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build xc3_rt.dll
