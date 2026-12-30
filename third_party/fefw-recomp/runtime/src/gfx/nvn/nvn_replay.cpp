@@ -338,8 +338,10 @@ uint64_t g_earlyz_draws = 0;        // draws emulated this session (trace summar
 // which is exactly the inverse of the shader's imageStore. One compute dispatch per list draw (640x360, a few microseconds); the
 // pass is closed and reopened around it.
 Ref<Texture> g_earlyz_mask_tex;     // the storage image this draw registers in (the pass's mask)
-bool g_earlyz_mask_ready = false;   // the current draw is a list draw: rebuild after it
+bool g_earlyz_mask_ready = false;   // the current draw is a list draw: rebuild (or flush) after it
+bool g_earlyz_mask_flush_only = false;   // XC3 MRT light-list draw: mask is already written via colour attachment (read-only storage image)
 uint64_t g_earlyz_mask_draws = 0;
+uint64_t g_earlyz_mask_flushes = 0;
 
 // What changed since the last draw. Ops set bits (mark_dirty); a draw handles and clears the groups it needs. A new submission, a
 // new pass and anything that binds other pipelines sets them all (a new command buffer has no dynamic state, a new pass has other
@@ -5077,6 +5079,7 @@ bool earlyz_mask_init() {
 // Does this draw register into a storage image the mask can be derived from? Decided per draw, used after its geometry.
 void earlyz_mask_plan(const ProgLayout& pl) {
     g_earlyz_mask_ready = false;
+    g_earlyz_mask_flush_only = false;
     g_earlyz_mask_tex = Ref<Texture>();
     static const bool on = [] {
         const std::string raw = nxrt::config_get_str("nvn", "earlyz_mask", "auto");
@@ -5089,10 +5092,15 @@ void earlyz_mask_plan(const ProgLayout& pl) {
     // The storage image first: only a shader that writes one can be a list writer, so the "not in earlyz_fs" note stays useful
     // instead of firing for every material in the frame (HANDOVER 90: the list defaults to the eleven NS1-era hashes).
     Texture* img = nullptr;
+    bool img_written = true;
     for (const BindingDesc& d : pl.bindings) {
         if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) continue;
         const TexResolved r = resolve_image(d);
-        if (r.tex) { img = r.tex; break; }
+        if (r.tex) {
+            img = r.tex;
+            img_written = d.shader->refl.bindings[d.index].written;
+            break;
+        }
     }
     if (!img) return;
     if (!fs_list_matches("earlyz_fs")) {
@@ -5109,6 +5117,27 @@ void earlyz_mask_plan(const ProgLayout& pl) {
                     S.stage[kFragment]->hash.c_str());
         return;
     }
+    // [nvn] earlyz_mask_mrt_skip (default true): XC3's light-list fragment shaders only read the R32UI registration mask via
+    // OpImageRead (no OpImageWrite/OpAtomicOr) and write the updated mask directly through MRT colour attachment 1 (hardware
+    // depth/stencil gated). Rebuilding the mask from color_tex[0] via compute is redundant; a narrow COLOR_ATTACHMENT_WRITE ->
+    // SHADER_STORAGE_READ barrier suffices so the next draw's OpImageRead sees the updated mask with zero compute bandwidth
+    // and zero layout transitions on the R32G32_UINT light list.
+    static const bool mrt_skip = nxrt::config_get_bool("nvn", "earlyz_mask_mrt_skip", true);
+    if (mrt_skip && !img_written) {
+        bool mask_is_rt = false;
+        for (uint32_t i = 1; i < S.ncolor && i < 8; ++i)
+            if (S.color_tex[i] && shares_image(S.color_tex[i].get(), img)) { mask_is_rt = true; break; }
+        if (mask_is_rt) {
+            g_earlyz_mask_tex = Ref<Texture>::share(img);
+            g_earlyz_mask_ready = true;
+            g_earlyz_mask_flush_only = true;
+            static std::unordered_set<const ShaderInfo*> s_ezm_mrt;
+            if (s_ezm_mrt.insert(S.stage[kFragment]).second)
+                NXLOG_I(kTag, "earlyz_mask: fs %s writes mask t%u (%s) via colour attachment (read-only storage image) — skipping compute rebuild (narrow barrier only)",
+                        S.stage[kFragment]->hash.c_str(), img->id, img->fmt ? img->fmt->name : "?");
+            return;
+        }
+    }
     g_earlyz_mask_tex = Ref<Texture>::share(img);
     g_earlyz_mask_ready = true;
     static std::unordered_set<const ShaderInfo*> s_ezm_on;
@@ -5121,10 +5150,37 @@ void earlyz_mask_plan(const ProgLayout& pl) {
 void earlyz_mask_rebuild() {
     if (!g_earlyz_mask_ready) return;
     g_earlyz_mask_ready = false;
+    const bool flush_only = g_earlyz_mask_flush_only;
+    g_earlyz_mask_flush_only = false;
     Texture* list = S.color_tex[0] ? S.color_tex[0].get() : nullptr;
     Texture* mask = g_earlyz_mask_tex.get();
-    if (!list || !mask || list == mask || !tex_gpu(list) || !tex_gpu(mask) || !earlyz_mask_init()) return;
+    if (!list || !mask || list == mask || !tex_gpu(list) || !tex_gpu(mask)) return;
     if (P.color_fmt[0] != VK_FORMAT_R32G32_UINT || tex_vk_format(mask) != VK_FORMAT_R32_UINT) return;   // not the light list
+    if (flush_only) {
+        end_pass(true);
+        g_pending.erase(std::remove_if(g_pending.begin(), g_pending.end(), [&](const PendingWrite& w) {
+            return same_image(w.tex.get(), list) || same_image(w.tex.get(), mask);
+        }), g_pending.end());
+        VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(F->cb, &di);
+        ++g_earlyz_mask_flushes;
+        static uint64_t logged_f = 0;
+        if (g_earlyz_mask_flushes - logged_f >= 2000) {
+            logged_f = g_earlyz_mask_flushes;
+            NXLOG_I(kTag, "earlyz_mask: %llu MRT list draws flushed with narrow barrier (compute rebuild skipped, %.1f per presented frame)",
+                    static_cast<unsigned long long>(g_earlyz_mask_flushes),
+                    static_cast<double>(g_earlyz_mask_flushes) / std::max<double>(1.0, static_cast<double>(counters().presents.load())));
+        }
+        return;
+    }
+    if (!earlyz_mask_init()) return;
     ViewRequest q;
     q.format = VK_FORMAT_R32G32_UINT;
     const VkImageView lv = tex_sampled_view(list, q);

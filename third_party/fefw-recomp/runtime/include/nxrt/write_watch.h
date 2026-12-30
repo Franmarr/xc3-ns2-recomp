@@ -59,6 +59,8 @@ void release_written(Region* r, uint64_t page);
 // Statistics since the last call (then reset): tracked pages dropped by forget (Map/UnmapPhysicalMemory), reservations capture_poll could
 // not query.
 void capture_stats(uint64_t* forgot_pages, uint64_t* poll_fail);
+// Syscall statistics since the last call (then reset): total GetWriteWatch calls in capture_poll and span chunks that fell back to 64 KiB.
+void capture_poll_stats(uint64_t* syscalls, uint64_t* span_fallbacks);
 
 // Any thread: the operating system is about to write [p, p + n) (a file read into guest memory): armed pages in the range become writable
 // and count as written. Cheap when no region exists.

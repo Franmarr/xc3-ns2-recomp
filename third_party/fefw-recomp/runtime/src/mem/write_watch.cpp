@@ -103,11 +103,11 @@ uint64_t ww_gap_words() {
     return gap;
 }
 
-// [memory] ww_capture_gap_words (default 8 = 2 MiB, clamped 0..4096): gap bridge for capture_poll() on VAMM regions.
-// Live Windows GetWriteWatch testing showed 64 MiB (256 words) increased kernel PTE scan time (1.56-2.00 ms vs 1.36-1.68 ms at 16);
-// 8 words (2 MiB) avoids scanning large empty holes while still coalescing nearby dirty allocations.
+// [memory] ww_capture_gap_words (default 256 = 64 MiB, clamped 0..4096): gap bridge for capture_poll() on VAMM regions.
+// Spans are clipped to 64 MiB VAMM reservation boundaries (svc_memory.cpp kVammReserve); within one 64 MiB reservation Windows
+// GetWriteWatch scans the 2 KiB kernel bitmap in ~18 us regardless of gaps, so bridging up to 64 MiB coalesces each reservation into 1 call.
 uint64_t ww_capture_gap_words() {
-    static const uint64_t gap = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("memory", "ww_capture_gap_words", 8), 0, 4096));
+    static const uint64_t gap = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("memory", "ww_capture_gap_words", 256), 0, 4096));
     return gap;
 }
 
@@ -408,6 +408,7 @@ struct Gauges {
 Gauges g_gauges;
 
 constexpr uint64_t kGranuleBytes = 64ull << 10;
+constexpr uint64_t kVammReserveBytes = 64ull << 20;   // matches svc_memory.cpp kVammReserve
 // VAMM regions (r->vamm): the pages the CPU wrote since their arm, from the write-watch record of each 64 KiB reservation that holds an
 // armed page (GetWriteWatch with reset). They lose their armed and valid bits and count as written, like a write fault elsewhere. Owner.
 std::atomic<uint64_t> g_ww_polls{0}, g_ww_poll_us{0}, g_ww_poll_hits{0};
@@ -469,18 +470,47 @@ void poll_write_watch(Region* r) {
             uint64_t span_lo = r->base + p_lo * kPage;
             const uint64_t span_hi = r->base + p_hi * kPage;
             while (span_lo < span_hi) {
-                ULONG_PTR count = addrs.size();
-                DWORD gran = 0;
-                ++local_polls;
-                if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(span_lo), static_cast<SIZE_T>(span_hi - span_lo),
-                                  addrs.data(), &count, &gran) != 0) {
-                    span_ok = false;
-                    break;
+                const uint64_t res_end = (span_lo & ~(kVammReserveBytes - 1)) + kVammReserveBytes;
+                const uint64_t chunk_hi = std::min(span_hi, res_end);
+                uint64_t cur = span_lo;
+                bool chunk_ok = true;
+                while (cur < chunk_hi) {
+                    ULONG_PTR count = addrs.size();
+                    DWORD gran = 0;
+                    ++local_polls;
+                    if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(cur), static_cast<SIZE_T>(chunk_hi - cur),
+                                      addrs.data(), &count, &gran) != 0) {
+                        chunk_ok = false;
+                        break;
+                    }
+                    for (ULONG_PTR i = 0; i < count; ++i) drop((reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage);
+                    if (count < addrs.size()) break;
+                    const uint64_t last_addr = reinterpret_cast<uint64_t>(addrs[count - 1]);
+                    cur = (last_addr >= cur && last_addr + kPage <= chunk_hi) ? (last_addr + kPage) : chunk_hi;
                 }
-                for (ULONG_PTR i = 0; i < count; ++i) drop((reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage);
-                if (count < addrs.size()) break;
-                const uint64_t last_addr = reinterpret_cast<uint64_t>(addrs[count - 1]);
-                span_lo = (last_addr >= span_lo && last_addr + kPage <= span_hi) ? (last_addr + kPage) : span_hi;
+                if (!chunk_ok) {
+                    // Fallback per 64 KiB granule for this chunk only (e.g. a 64 KiB fallback reservation or unit test).
+                    const uint64_t gpages = kGranuleBytes / kPage;
+                    uint64_t g = cur & ~(kGranuleBytes - 1);
+                    while (g < chunk_hi) {
+                        const uint64_t lo = std::max(g, r->base), hi = std::min(g + kGranuleBytes, r->base + r->npages * kPage);
+                        const uint64_t first = (lo - r->base) / kPage, n_pg = (hi - lo) / kPage;
+                        if (any_set(r->prot.get(), first, n_pg)) {
+                            ULONG_PTR count = 16;
+                            DWORD gran = 0;
+                            ++local_polls;
+                            const bool ok = GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo),
+                                                          addrs.data(), &count, &gran) == 0;
+                            if (!ok) {
+                                for (uint64_t i = 0; i < gpages && first + i < r->npages; ++i) drop(first + i);
+                            } else {
+                                for (ULONG_PTR i = 0; i < count; ++i) drop((reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage);
+                            }
+                        }
+                        g += kGranuleBytes;
+                    }
+                }
+                span_lo = chunk_hi;
             }
             w0 = w1 + 1;
         }
@@ -654,11 +684,16 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
         }
     }
     if (r->vamm) {   // the pages' write-watch record from now on; the owner polls it (take_written / capture_poll)
-        if (ResetWriteWatch(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n)) != 0) {
-            for (uint64_t g = a & ~(kGranuleBytes - 1); g < a + n; g += kGranuleBytes) {
-                const uint64_t lo = std::max(g, a), hi = std::min(g + kGranuleBytes, a + n);
-                if (ResetWriteWatch(reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo)) != 0) return false;
+        for (uint64_t cur = a, end_a = a + n; cur < end_a;) {
+            const uint64_t res_end = (cur & ~(kVammReserveBytes - 1)) + kVammReserveBytes;
+            const uint64_t chunk_hi = std::min(end_a, res_end);
+            if (ResetWriteWatch(reinterpret_cast<void*>(cur), static_cast<SIZE_T>(chunk_hi - cur)) != 0) {
+                for (uint64_t g = cur & ~(kGranuleBytes - 1); g < chunk_hi; g += kGranuleBytes) {
+                    const uint64_t lo = std::max(g, cur), hi = std::min(g + kGranuleBytes, chunk_hi);
+                    if (ResetWriteWatch(reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo)) != 0) return false;
+                }
             }
+            cur = chunk_hi;
         }
         set_bits(r->prot.get(), first, count, true);
         set_bits(r->valid.get(), first, count, true);
@@ -763,8 +798,12 @@ bool all_valid_or_armed(const Region* r, uint64_t first, uint64_t count, const s
 uint64_t guard_faults() { return g_guard_faults.load(std::memory_order_relaxed); }
 
 std::atomic<bool> g_capture_owns_vamm{false};
-std::atomic<uint64_t> g_cap_forgot{0}, g_cap_pollfail{0};
+std::atomic<uint64_t> g_cap_forgot{0}, g_cap_pollfail{0}, g_cap_syscalls{0}, g_cap_span_fallbacks{0};
 void capture_stats(uint64_t* f, uint64_t* p) { *f = g_cap_forgot.exchange(0); *p = g_cap_pollfail.exchange(0); }
+void capture_poll_stats(uint64_t* s, uint64_t* fb) {
+    *s = g_cap_syscalls.exchange(0, std::memory_order_relaxed);
+    *fb = g_cap_span_fallbacks.exchange(0, std::memory_order_relaxed);
+}
 void set_capture_owns_vamm(bool on) { g_capture_owns_vamm.store(on); }
 bool region_is_vamm(const Region* r) { return r && r->vamm; }
 bool region_has_armed(const Region* r) { return r && r->has_armed.load(std::memory_order_acquire); }
@@ -795,10 +834,11 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
     // Same switch as poll_write_watch above ([mem] ww_span).
     static const bool span_enabled = nxrt::config_get_bool("memory", "ww_span", true);
     if (span_enabled) {
-    // Coalesce armed words across gaps <= ww_capture_gap_words() (default 256 words = 64 MiB) to minimise GetWriteWatch syscalls.
+    // Coalesce armed words across gaps <= ww_capture_gap_words(), splitting queries at 64 MiB VAMM reservation boundaries
+    // (svc_memory.cpp kVammReserve). If any single chunk spans 64 KiB fallback reservations, fall back only for that chunk.
     const uint64_t max_gap_words = ww_capture_gap_words();
-    bool span_ok = true;
-    for (uint64_t w0 = w_first; w0 <= w_last && span_ok;) {
+    uint64_t local_syscalls = 0, local_fallbacks = 0;
+    for (uint64_t w0 = w_first; w0 <= w_last;) {
         const uint64_t first_bits = r->prot[w0].load(std::memory_order_relaxed);
         if (!first_bits) { ++w0; continue; }
         uint64_t w1 = w0;
@@ -814,27 +854,68 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
         uint64_t span_lo = r->base + p_lo * kPage;
         const uint64_t span_hi = r->base + p_hi * kPage;
         while (span_lo < span_hi) {
-            ULONG_PTR count = addrs.size();
-            DWORD gran = 0;
-            if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(span_lo), static_cast<SIZE_T>(span_hi - span_lo),
-                              addrs.data(), &count, &gran) != 0) {
-                span_ok = false;
-                break;
+            const uint64_t res_end = (span_lo & ~(kVammReserveBytes - 1)) + kVammReserveBytes;
+            const uint64_t chunk_hi = std::min(span_hi, res_end);
+            uint64_t cur = span_lo;
+            bool chunk_ok = true;
+            while (cur < chunk_hi) {
+                ULONG_PTR count = addrs.size();
+                DWORD gran = 0;
+                ++local_syscalls;
+                if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(cur), static_cast<SIZE_T>(chunk_hi - cur),
+                                  addrs.data(), &count, &gran) != 0) {
+                    chunk_ok = false;
+                    break;
+                }
+                if (count) {
+                    out.reserve(out.size() + static_cast<size_t>(count));
+                    for (ULONG_PTR i = 0; i < count; ++i) {
+                        const uint64_t pg = (reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage;
+                        if (pg < r->npages && (r->prot[pg >> 6].load(std::memory_order_relaxed) & bit(pg))) out.push_back(pg);
+                    }
+                }
+                if (count < addrs.size()) break;
+                const uint64_t last_addr = reinterpret_cast<uint64_t>(addrs[count - 1]);
+                cur = (last_addr >= cur && last_addr + kPage <= chunk_hi) ? (last_addr + kPage) : chunk_hi;
             }
-            if (count) {
-                out.reserve(out.size() + static_cast<size_t>(count));
-                for (ULONG_PTR i = 0; i < count; ++i) {
-                    const uint64_t pg = (reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage;
-                    if (pg < r->npages && (r->prot[pg >> 6].load(std::memory_order_relaxed) & bit(pg))) out.push_back(pg);
+            if (!chunk_ok) {
+                ++local_fallbacks;
+                uint64_t g = cur & ~(kGranuleBytes - 1);
+                while (g < chunk_hi) {
+                    const uint64_t lo = std::max(g, r->base), hi = std::min(g + kGranuleBytes, r->base + r->npages * kPage);
+                    const uint64_t p0 = (lo - r->base) / kPage, p1 = (hi - r->base) / kPage;
+                    if (p1 > p0 && any_set(r->prot.get(), p0, p1 - p0)) {
+                        ULONG_PTR count = 16;
+                        DWORD gran = 0;
+                        ++local_syscalls;
+                        const bool ok = GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo),
+                                                      addrs.data(), &count, &gran) == 0;
+                        if (!ok) {
+                            g_cap_pollfail.fetch_add(1, std::memory_order_relaxed);
+                            for (uint64_t pg = p0; pg < p1; ++pg) {
+                                if (!test(r->prot.get(), pg)) continue;
+                                const uint64_t b = bit(pg);
+                                r->prot[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
+                                r->valid[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
+                                r->written[pg >> 6].fetch_or(b, std::memory_order_acq_rel);
+                            }
+                        } else {
+                            for (ULONG_PTR i = 0; i < count; ++i) {
+                                const uint64_t pg = (reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage;
+                                if (pg < r->npages && test(r->prot.get(), pg)) out.push_back(pg);
+                            }
+                        }
+                    }
+                    g += kGranuleBytes;
                 }
             }
-            if (count < addrs.size()) break;
-            const uint64_t last_addr = reinterpret_cast<uint64_t>(addrs[count - 1]);
-            span_lo = (last_addr >= span_lo && last_addr + kPage <= span_hi) ? (last_addr + kPage) : span_hi;
+            span_lo = chunk_hi;
         }
         w0 = w1 + 1;
     }
-    if (span_ok) return;
+    if (local_syscalls) g_cap_syscalls.fetch_add(local_syscalls, std::memory_order_relaxed);
+    if (local_fallbacks) g_cap_span_fallbacks.fetch_add(local_fallbacks, std::memory_order_relaxed);
+    return;
     }   // [mem] ww_span
     // Fallback: one query per 64 KiB reservation when alias window is not a single reservation (e.g. unit tests)
     const uint64_t end = r->base + r->npages * kPage;

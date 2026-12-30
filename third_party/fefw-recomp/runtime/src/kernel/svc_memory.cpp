@@ -697,6 +697,36 @@ void unmap_transfer_memory(::Ctx* c) {
 // Host side: one reservation per 64 KiB granule, its mapped pages in a 16-bit mask; pages are committed and decommitted individually
 // (fresh pages read as zero, like the kernel's cleared pages) and the granule is released when its last page goes.
 std::map<uint64_t, uint16_t> g_phys;   // granule base -> mask of the physical pages mapped in it (bit n = page n of the granule)
+// Host reservations backing g_phys: aligned 64 MiB MEM_RESERVE|MEM_WRITE_WATCH blocks (falling back to 64 KiB granules when a 64 MiB
+// slot is not free). Windows GetWriteWatch() fails across separate VirtualAlloc reservations, so 64 KiB per-granule reservations forced
+// capture_poll() into ~4,400 syscalls/frame (~3.5 ms); 64 MiB blocks cut that to ~20 syscalls/frame (~0.2-0.4 ms) with zero extra RAM
+// (pages are still committed/decommitted individually).
+constexpr uint64_t kVammReserve = 64ull << 20;
+struct PhysRes { uint64_t size = 0; uint32_t live = 0; };
+std::map<uint64_t, PhysRes> g_phys_res;   // reservation base -> {size (64 MiB or 64 KiB), count of live g_phys granules inside it}
+
+std::map<uint64_t, PhysRes>::iterator phys_res_find(uint64_t g) {
+    auto it = g_phys_res.upper_bound(g);
+    if (it == g_phys_res.begin()) return g_phys_res.end();
+    --it;
+    if (g >= it->first && g + mem::kAllocGranularity <= it->first + it->second.size) return it;
+    return g_phys_res.end();
+}
+bool phys_res_overlaps(uint64_t lo, uint64_t size) {
+    const uint64_t hi = lo + size;
+    auto it = g_phys_res.upper_bound(lo);
+    if (it != g_phys_res.begin()) {
+        auto prev = it;
+        --prev;
+        if (prev->first + prev->second.size > lo) return true;
+    }
+    return it != g_phys_res.end() && it->first < hi;
+}
+bool range_host_free(uint64_t lo, uint64_t size) {
+    MEMORY_BASIC_INFORMATION mi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(lo), &mi, sizeof mi)) return false;
+    return mi.State == MEM_FREE && reinterpret_cast<uint64_t>(mi.BaseAddress) + mi.RegionSize >= lo + size;
+}
 // The pages set in g_phys, kept up to date by map and unmap. The limit check used to add them up over the whole map on every call: with
 // XC3 NS2's ~2.5 GiB of mesh pools that is ~40k granules, ~1 ms per call, and the game maps a new pool in ~70 calls on its main thread
 // (a ~70 ms frame mid-game, 2026-11-20).
@@ -756,7 +786,7 @@ void map_physical_memory(::Ctx* c) {
         auto it = g_phys.find(g);
         const uint16_t add = static_cast<uint16_t>(want & ~(it == g_phys.end() ? 0 : it->second));
         if (!add) continue;
-        bool ok = it != g_phys.end() || granule_free(g);
+        bool ok = it != g_phys.end() || phys_res_find(g) != g_phys_res.end() || granule_free(g);
         uint64_t busy_page = g;
         for (uint64_t i = 0; ok && i < kGranulePages; ++i) {
             const uint64_t page = g + i * mem::kPage;
@@ -808,12 +838,30 @@ void map_physical_memory(::Ctx* c) {
         auto it = g_phys.find(g);
         if (it == g_phys.end()) {
             // MEM_WRITE_WATCH: the write tracker reads which pages the CPU wrote (GetWriteWatch) instead of making them read-only; a
-            // protection change under a live GPU import of these pages hung the NVIDIA GPU once the CPU and GPU overlapped (write_watch.cpp)
-            if (VirtualAlloc(reinterpret_cast<void*>(g), static_cast<SIZE_T>(kGranule), MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) != reinterpret_cast<void*>(g)) {
-                NXLOG_E(kTag, "MapPhysicalMemory: reserving %llx failed, error %lu", U(g), static_cast<unsigned long>(GetLastError()));
-                svc_ret(c, kernel::kOutOfMemory);
-                return;
+            // protection change under a live GPU import of these pages hung the NVIDIA GPU once the CPU and GPU overlapped (write_watch.cpp).
+            // Reserve aligned 64 MiB blocks inside the VAMM alias window so GetWriteWatch can poll whole spans in one syscall instead of
+            // one per 64 KiB granule; fall back to a 64 KiB reservation if the 64 MiB block is not completely free.
+            auto rit = phys_res_find(g);
+            if (rit == g_phys_res.end()) {
+                const uint64_t blk = g & ~(kVammReserve - 1);
+                if (within(blk, kVammReserve, mem::alias_base(), mem::kAliasSize) && in_map_region(blk, kVammReserve) &&
+                    !phys_res_overlaps(blk, kVammReserve) && range_host_free(blk, kVammReserve)) {
+                    if (VirtualAlloc(reinterpret_cast<void*>(blk), static_cast<SIZE_T>(kVammReserve), MEM_RESERVE | MEM_WRITE_WATCH,
+                                     PAGE_READWRITE) == reinterpret_cast<void*>(blk)) {
+                        rit = g_phys_res.emplace(blk, PhysRes{kVammReserve, 0}).first;
+                    }
+                }
+                if (rit == g_phys_res.end()) {
+                    if (VirtualAlloc(reinterpret_cast<void*>(g), static_cast<SIZE_T>(kGranule), MEM_RESERVE | MEM_WRITE_WATCH,
+                                     PAGE_READWRITE) != reinterpret_cast<void*>(g)) {
+                        NXLOG_E(kTag, "MapPhysicalMemory: reserving %llx failed, error %lu", U(g), static_cast<unsigned long>(GetLastError()));
+                        svc_ret(c, kernel::kOutOfMemory);
+                        return;
+                    }
+                    rit = g_phys_res.emplace(g, PhysRes{kGranule, 0}).first;
+                }
             }
+            ++rit->second.live;
             it = g_phys.emplace(g, uint16_t{0}).first;
         }
         const uint16_t add = static_cast<uint16_t>(want & ~it->second);
@@ -868,6 +916,8 @@ void unmap_physical_memory(::Ctx* c) {
     // fault right after the call like the console's. kDeferGranules: 4 MiB.
     constexpr uint64_t kDeferGranules = 64;
     const bool defer = ((end + kGranule - 1) / kGranule) - (addr / kGranule) >= kDeferGranules;
+    std::vector<std::pair<uint64_t, uint64_t>> decommit_granules;   // (granule, res_base) to decommit if res_base stays alive
+    std::vector<uint64_t> released_res;
     for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
         auto it = g_phys.find(g);
         if (it == g_phys.end()) continue;
@@ -877,10 +927,20 @@ void unmap_physical_memory(::Ctx* c) {
         it->second = static_cast<uint16_t>(it->second & ~drop);
         g_phys_pages -= static_cast<uint64_t>(std::popcount(drop));
         if (it->second == 0) {
-            if (defer) release_later(g);   // the host reservation goes on the release thread
-            else VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
-            mem::vm_set(g, kGranule, mem::kMemFree, 0);   // the granule's other pages were free already
+            auto rit = phys_res_find(g);
             g_phys.erase(it);
+            if (rit != g_phys_res.end() && rit->second.live > 0 && --rit->second.live == 0) {
+                const uint64_t rbase = rit->first;
+                g_phys_res.erase(rit);
+                released_res.push_back(rbase);
+                if (defer) release_later(rbase);   // the host reservation goes on the release thread
+                else VirtualFree(reinterpret_cast<void*>(rbase), 0, MEM_RELEASE);
+            } else if (rit != g_phys_res.end()) {
+                decommit_granules.emplace_back(g, rit->first);
+            } else {
+                VirtualFree(reinterpret_cast<void*>(g), static_cast<SIZE_T>(kGranule), MEM_DECOMMIT);
+            }
+            mem::vm_set(g, kGranule, mem::kMemFree, 0);   // the granule's other pages were free already
             continue;
         }
         for (uint64_t i = 0; i < kGranulePages; ++i)
@@ -888,6 +948,11 @@ void unmap_physical_memory(::Ctx* c) {
                 VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT);
                 mem::vm_set(g + i * mem::kPage, mem::kPage, mem::kMemFree, 0);
             }
+    }
+    for (const auto& dg : decommit_granules) {
+        bool gone = false;
+        for (uint64_t rb : released_res) { if (rb == dg.second) { gone = true; break; } }
+        if (!gone) VirtualFree(reinterpret_cast<void*>(dg.first), static_cast<SIZE_T>(kGranule), MEM_DECOMMIT);
     }
     NXLOG_D(kTag, "UnmapPhysicalMemory(addr %llx, size %llx)", U(addr), U(size));
     svc_ret(c, kernel::kOk);
@@ -965,7 +1030,8 @@ void svc_memory_reset_for_tests() {
     std::lock_guard lk(g_mu);
     for (auto& kv : g_windows) alias_free(kv.first);
     g_windows.clear();
-    for (auto& kv : g_phys) VirtualFree(reinterpret_cast<void*>(kv.first), 0, MEM_RELEASE);
+    for (auto& kv : g_phys_res) VirtualFree(reinterpret_cast<void*>(kv.first), 0, MEM_RELEASE);
+    g_phys_res.clear();
     g_phys.clear();
     g_phys_pages = 0;
     g_maps.clear();

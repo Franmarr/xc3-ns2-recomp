@@ -1365,11 +1365,13 @@ void cap_log() {
             (long long)g_cap_binds, (long long)g_cap_wbinds, (long long)(g_cap_first >> 10), (long long)(g_cap_poll >> 10), (long long)(g_cap_excl >> 10),
             (long long)(g_cap_wbb >> 10), (long long)g_cap_wbn, (long long)(g_cap_vb_subpage_wb >> 10), (long long)g_cap_pool_writes, (long long)g_cap_esc[0], (long long)g_cap_esc[1], (long long)g_cap_esc[2], (long long)g_cap_esc[3],
             (long long)g_cap_esc[4], (long long)g_cap_esc[5], (long long)g_cap_esc[6]);
-    uint64_t forgot = 0, pollfail = 0;
+    uint64_t forgot = 0, pollfail = 0, cap_syscalls = 0, cap_fallbacks = 0;
     mem::ww::capture_stats(&forgot, &pollfail);
+    mem::ww::capture_poll_stats(&cap_syscalls, &cap_fallbacks);
     NXLOG_I(kTag, "mirror_capture diag: first-use pages copied again %lld KiB (new %lld KiB); tracked pages dropped by Map/UnmapPhysicalMemory %llu KiB; "
-            "write-watch queries failed %llu", (long long)(g_cap_again >> 10), (long long)((g_cap_first - g_cap_again) >> 10),
-            (unsigned long long)(forgot * 4), (unsigned long long)pollfail);
+            "write-watch queries failed %llu; poll syscalls %llu (64 KiB fallbacks %llu)", (long long)(g_cap_again >> 10),
+            (long long)((g_cap_first - g_cap_again) >> 10), (unsigned long long)(forgot * 4), (unsigned long long)pollfail,
+            (unsigned long long)cap_syscalls, (unsigned long long)cap_fallbacks);
     std::vector<Mirror*> top(g_mirrors.begin(), g_mirrors.end());
     std::sort(top.begin(), top.end(), [](const Mirror* a, const Mirror* b) { return a->st_copied > b->st_copied; });
     for (size_t i = 0; i < top.size() && i < 4 && top[i]->st_copied; ++i)
