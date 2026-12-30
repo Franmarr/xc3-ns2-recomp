@@ -1169,12 +1169,14 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         const bool is_dlss = g3d.upscaler == "dlss", is_off = g3d.upscaler == "bilinear";
         const char* const* mzh = is_dlss ? kModeDlssZh : is_off ? kModeOffZh : kModeTemporalZh;
         const char* const* men = is_dlss ? kModeDlssEn : is_off ? kModeOffEn : kModeTemporalEn;
+        const double cur_share = kRenderQuality[std::clamp(g3d.res_preset, 0, kRenderQualityCount - 1)].share;
+        const bool rq_live = (cur_share > 0.0) && nvn::render_quality_live_supported();
         if (card_choice("game_res", is_dlss ? "DLSS 模式" : is_off ? "渲染分辨率" : "超分模式",
                         is_dlss ? "DLSS mode" : is_off ? "Render resolution" : "Upscaler mode",
-                        "3D 场景按输出分辨率的百分比渲染，再放大到输出；百分比越低越快、越模糊。分辨率固定，不会动态下降。「主机原版」= 游戏自己的动态 720p。重启后生效。",
+                        "3D 场景按输出分辨率的百分比渲染，再放大到输出；百分比越低越快、越模糊。分辨率固定，不会动态下降。各固定档位点「应用并保存」后实时生效；「主机原版」= 游戏自己的动态 720p（需重启生效）。",
                         "The 3D scene renders at this share of the output and is brought up to it: lower is faster and softer. The resolution "
-                        "stays fixed (no dynamic drops). Console = the game's own dynamic 720p. Takes effect after a restart.",
-                        &g3d.res_preset, mzh, men, kGameResCount, true)) {
+                        "stays fixed (no dynamic drops). Fixed presets apply live when applied; Console = the game's own dynamic 720p (restart).",
+                        &g3d.res_preset, mzh, men, kGameResCount, !rq_live, rq_live)) {
             mark(p);
         }
         {   // the size this mode renders at, so the percentages mean something

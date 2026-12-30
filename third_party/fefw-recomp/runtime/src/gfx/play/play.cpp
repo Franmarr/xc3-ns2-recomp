@@ -506,6 +506,9 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
         const int idx = std::clamp(g3d.res_preset, 0, kRenderQualityCount - 1);
         const RenderQuality& rq = kRenderQuality[idx];
         std::string err;
+        // Apply fixed render-quality tiers (DLAA / Quality / Balanced / Performance / Ultra Performance) live at the
+        // next frame boundary without restarting when supported (ported from xc2-ns2-recomp).
+        const bool applied_live = (rq.share > 0.0) && nvn::set_render_quality_live(0, rq.key);
         // Preserve an explicit [xc3] native_res > 0 for fixed render quality presets: xc3_boot scales native_res=2
         // from [upscale] render_quality and disables NVN attachment scaling via game_handles_render_quality, so the
         // two never multiply (issue #94). Only "console" (share <= 0, dynamic resolution) requires native_res = 0.
@@ -514,7 +517,8 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
             ok = config_write("xc3", "native_res", "0", &err) && config_write("xc3", "res_class", "0", &err);
         }
         if (!ok) NXLOG_W(kTag, "cannot persist the 3D render quality to nxrt.ini: %s", err.c_str());
-        else NXLOG_I(kTag, "3D render quality -> %s saved to nxrt.ini (takes effect on restart)", rq.key);
+        else NXLOG_I(kTag, "3D render quality -> %s saved to nxrt.ini (%s)", rq.key,
+                     applied_live ? "applied live" : "takes effect on restart");
     }
 }
 

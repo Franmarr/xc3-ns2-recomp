@@ -1249,7 +1249,7 @@ float attach_targets(bool fix) {
         if (!tex_gpu_attachment(ts[i])) continue;
         if (fix) {
             const float want = tex_scale_wanted(ts[i]);
-            if (want != tex_scale(ts[i])) tex_rescale(ts[i], *F, want, "used as a render target");
+            if (std::fabs(want - tex_scale(ts[i])) >= 1e-4f) tex_rescale(ts[i], *F, want, "used as a render target", false);
             if (ts[i]->is_display && extras::hdr_highlights_kept()) tex_promote_float(ts[i], *F, "the window");   // the game's highlights above 1
         }
         const float sc = tex_scale(ts[i]);
@@ -1259,7 +1259,9 @@ float attach_targets(bool fix) {
     if (lo == 0.0f) return 1.0f;
     if (lo != hi && fix) {
         for (uint32_t i = 0; i < n; ++i)
-            if (tex_gpu(ts[i]) && tex_scale(ts[i]) != lo) tex_rescale(ts[i], *F, lo, "a render target of the same pass cannot be scaled");
+            if (tex_gpu(ts[i]) && tex_scale(ts[i]) != lo)
+                tex_rescale(ts[i], *F, lo, "a render target of the same pass cannot be scaled",
+                            lo == 1.0f && tex_scale_wanted(ts[i]) != 1.0f);
     }
     return lo;
 }
@@ -6989,7 +6991,7 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     tex_ensure_current(src, *F);
     if (!tex_gpu_attachment(dst)) return false;
     const float dst_want = tex_scale_wanted(dst);
-    if (tex_scale(dst) != dst_want) tex_rescale(dst, *F, dst_want, "upscaler already at output size");
+    if (std::fabs(tex_scale(dst) - dst_want) >= 1e-4f) tex_rescale(dst, *F, dst_want, "upscaler already at output size", false);
     tex_transition(src, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     tex_transition(dst, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tex_mark_gpu_written(dst);

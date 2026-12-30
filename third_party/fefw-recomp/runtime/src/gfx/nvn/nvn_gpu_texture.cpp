@@ -848,78 +848,112 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
 // The resolution scale: the game's play settings ([display] render_scale, turned into a factor by the game module and handed over in
 // gfx::tuning) or, for tests, [gfx] render_scale (a number, NXRT_GFX_RENDER_SCALE), which wins. Fixed once known: images keep their size.
 // Stays 1 (not fixed) until one of them is there.
-// [upscale] render_quality, when set, decides both scales from [am] resolution's height.
-struct QualityScales { bool set = false; float scene = 1.0f, out = 1.0f; const char* key = ""; int out_h = 0; };
-const QualityScales& quality_scales() {
-    static const QualityScales q = [] {
-        QualityScales r;
-        if (nxrt::gfx::tuning().game_handles_render_quality.load(std::memory_order_relaxed)) {
-            NXLOG_I(kTag, "[upscale] render_quality handled in-engine by game module (NVN attachment scale 1.000)");
-            return r;
+// [upscale] render_quality, when set (and not overridden by explicit [gfx] render_scale/output_scale, game_handles_render_quality,
+// or [xc3] engine_scale), decides both scales from [am] resolution's height and can be updated live on the render thread at frame boundaries.
+float normalize_scale(float s) {
+    if (!(s > 0.0f)) return 1.0f;
+    s = std::clamp(s, 0.25f, 4.0f);
+    s = std::round(s * 1080.0f) / 1080.0f;   // a whole number of lines at 1080 (1.333 -> 4/3: 1440, not 1439)
+    if (std::fabs(s - 1.0f) < 0.01f) s = 1.0f;
+    return s;
+}
+
+std::mutex g_qs_mu;
+std::atomic<bool> g_qs_inited{false};
+std::atomic<bool> g_qs_set_live{false};
+std::atomic<bool> g_qs_live_capable{false};
+std::atomic<float> g_qs_scene_live{1.0f};
+std::atomic<float> g_qs_out_live{1.0f};
+std::atomic<int> g_qs_out_h_live{0};
+std::atomic<bool> g_qs_lock_live{false};
+std::string g_qs_cur_key;
+int g_qs_cur_out_h = 0;
+
+std::atomic<bool> g_qs_pending{false};
+std::string g_qs_pend_key;
+int g_qs_pend_out_h = 0;
+float g_qs_pend_scene = 1.0f;
+float g_qs_pend_out = 1.0f;
+bool g_qs_pend_lock = false;
+
+void ensure_quality_init() {
+    if (g_qs_inited.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_qs_mu);
+    if (g_qs_inited.load(std::memory_order_relaxed)) return;
+    const bool explicit_scale = !nxrt::config_get_str("gfx", "render_scale", "").empty() ||
+                                !nxrt::config_get_str("gfx", "output_scale", "").empty();
+    const bool engine_scaled = nxrt::gfx::tuning().engine_scene_scaled.load(std::memory_order_relaxed);
+    if (nxrt::gfx::tuning().game_handles_render_quality.load(std::memory_order_relaxed)) {
+        NXLOG_I(kTag, "[upscale] render_quality handled in-engine by game module (NVN attachment scale 1.000)");
+        g_qs_inited.store(true, std::memory_order_release);
+        return;
+    }
+    const std::string key = nxrt::config_get_str("upscale", "render_quality", "");
+    const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(key.c_str());
+    const std::string am = nxrt::config_get_str("am", "resolution", "");
+    const size_t x = am.find_first_of("xX");
+    const int h = x == std::string::npos ? 0 : std::atoi(am.c_str() + x + 1);
+    const int out_h = h >= 720 && h <= 4320 ? h : 1080;
+    const bool cfg_lock = nxrt::config_get_bool("upscale", "lock_render_size", false);
+    if (m) {
+        double scene_d = 1.0, out_d = 1.0;
+        const bool fixed_tier = nxrt::render_quality_scales(*m, out_h, &scene_d, &out_d);
+        float scene = fixed_tier ? normalize_scale(static_cast<float>(scene_d)) : 1.0f;
+        const float out = fixed_tier ? normalize_scale(static_cast<float>(out_d)) : 1.0f;
+        if (fixed_tier && engine_scaled) {
+            NXLOG_I(kTag, "render quality %s: the game builds its 3D targets at scene scale %.3f itself, NVN keeps them at 1.000", m->key, scene_d);
+            scene = 1.0f;
         }
-        const std::string key = nxrt::config_get_str("upscale", "render_quality", "");
-        const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(key.c_str());
-        if (!m) return r;
-        r.set = true;
-        r.key = m->key;
-        const std::string am = nxrt::config_get_str("am", "resolution", "");
-        const size_t x = am.find_first_of("xX");
-        const int h = x == std::string::npos ? 0 : std::atoi(am.c_str() + x + 1);
-        r.out_h = h >= 720 && h <= 4320 ? h : 1080;
-        double scene = 1.0, out = 1.0;
-        if (nxrt::render_quality_scales(*m, r.out_h, &scene, &out)) {
-            r.scene = static_cast<float>(scene);
-            r.out = static_cast<float>(out);
-            // The game module scaled the game's own 3D ladder by the scene scale: the targets come out at that size already.
-            if (nxrt::gfx::tuning().engine_scene_scaled.load(std::memory_order_relaxed)) {
-                NXLOG_I(kTag, "render quality %s: the game builds its 3D targets at scene scale %.3f itself, NVN keeps them at 1.000", r.key, scene);
-                r.scene = 1.0f;
-            }
-        }
-        NXLOG_I(kTag, "render quality %s at a %dp output: scene scale %.3f, output scale %.3f ([upscale] render_quality)", r.key, r.out_h,
-                static_cast<double>(r.scene), static_cast<double>(r.out));
-        return r;
-    }();
-    return q;
+        g_qs_cur_key = m->key;
+        g_qs_cur_out_h = out_h;
+        g_qs_scene_live.store(scene, std::memory_order_relaxed);
+        g_qs_out_live.store(out, std::memory_order_relaxed);
+        g_qs_out_h_live.store(out_h, std::memory_order_relaxed);
+        g_qs_lock_live.store(m->share > 0.0, std::memory_order_relaxed);
+        g_qs_set_live.store(true, std::memory_order_relaxed);
+        g_qs_live_capable.store(fixed_tier && !explicit_scale && !engine_scaled, std::memory_order_relaxed);
+        NXLOG_I(kTag, "render quality %s at a %dp output: scene scale %.3f, output scale %.3f ([upscale] render_quality)",
+                m->key, out_h, static_cast<double>(scene), static_cast<double>(out));
+        if (m->share > 0.0) NXLOG_I(kTag, "dynamic-resolution lock on ([upscale] render_quality)");
+    } else {
+        g_qs_cur_out_h = out_h;
+        g_qs_lock_live.store(cfg_lock, std::memory_order_relaxed);
+        g_qs_live_capable.store(!explicit_scale && !engine_scaled, std::memory_order_relaxed);
+        if (cfg_lock) NXLOG_I(kTag, "dynamic-resolution lock on ([upscale] lock_render_size)");
+    }
+    g_qs_inited.store(true, std::memory_order_release);
 }
 
 float g_render_scale = 0.0f;
 float render_scale_now() {
+    ensure_quality_init();
+    if (g_qs_set_live.load(std::memory_order_acquire)) return g_qs_scene_live.load(std::memory_order_relaxed);
     if (g_render_scale > 0.0f) return g_render_scale;
     static const std::string v = nxrt::config_get_str("gfx", "render_scale", "");   // once: every draw asks (support_for_draw), and a lookup is a getenv
     float sc = 1.0f;
-    if (quality_scales().set) {
-        sc = quality_scales().scene;
-    } else if (!v.empty()) {
+    if (!v.empty()) {
         sc = static_cast<float>(std::atof(v.c_str()));
     } else {
         sc = nxrt::gfx::tuning().render_scale.load();
         if (!(sc > 0.0f)) return 1.0f;
     }
-    if (!(sc > 0.0f)) sc = 1.0f;
-    sc = std::clamp(sc, 0.25f, 4.0f);
-    sc = std::round(sc * 1080.0f) / 1080.0f;   // a whole number of lines at 1080 (1.333 -> 4/3: 1440, not 1439)
-    if (std::fabs(sc - 1.0f) < 0.01f) sc = 1.0f;
+    sc = normalize_scale(sc);
     g_render_scale = sc;
-    NXLOG_I(kTag, "render scale %.3f (%s)", sc, quality_scales().set ? "[upscale] render_quality" : v.empty() ? "play settings" : "[gfx] render_scale");
+    NXLOG_I(kTag, "render scale %.3f (%s)", sc, v.empty() ? "play settings" : "[gfx] render_scale");
     return sc;
 }
 
 // [gfx] output_scale (default: render_scale): scale of targets at least output_min_width wide (the output side); narrower ones keep
-// render_scale, so the upscaler's input and output sizes can differ. Fixed once read.
+// render_scale, so the upscaler's input and output sizes can differ. Fixed once read unless driven by [upscale] render_quality.
 float output_scale_now() {
+    ensure_quality_init();
+    if (g_qs_set_live.load(std::memory_order_acquire)) return g_qs_out_live.load(std::memory_order_relaxed);
     static const float out = [] {
-        if (quality_scales().set) {   // [upscale] render_quality decides it (the console mode: 1)
-            const float q = quality_scales().out;
-            return std::fabs(q - 1.0f) < 0.01f ? 1.0f : std::round(q * 1080.0f) / 1080.0f;
-        }
         const std::string v = nxrt::config_get_str("gfx", "output_scale", "");
         if (v.empty()) return 0.0f;   // follows render_scale
         float s = static_cast<float>(std::atof(v.c_str()));
         if (!(s > 0.0f)) return 0.0f;
-        s = std::clamp(s, 0.25f, 4.0f);
-        s = std::round(s * 1080.0f) / 1080.0f;
-        if (std::fabs(s - 1.0f) < 0.01f) s = 1.0f;
+        s = normalize_scale(s);
         NXLOG_I(kTag, "output scale %.3f ([gfx] output_scale, targets from %lld wide)", s,
                 static_cast<long long>(nxrt::config_get_int("gfx", "output_min_width", 1920)));
         return s;
@@ -1006,13 +1040,14 @@ float attachment_scale(const Texture& t) {
     const float scene = render_scale_now(), out = output_scale_now();
     static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
     static const int min_w = static_cast<int>(nxrt::config_get_int("gfx", "render_scale_min_width", 0));
-    const QualityScales& qs = quality_scales();
+    const bool q_set = g_qs_set_live.load(std::memory_order_acquire);
+    const int q_out_h = g_qs_out_h_live.load(std::memory_order_relaxed);
     const TextureBuilderInfo& b = t.b;
     const bool compressed = !t.fmt || t.fmt->compressed;
     const int blk_w = t.fmt ? t.fmt->block_w : 1;
     const int blk_h = t.fmt ? t.fmt->block_h : 1;
     return compute_attachment_scale(b.width, b.height, b.target, b.flags, compressed, blk_w, blk_h,
-                                    scene, out, out_min, min_w, qs.set, qs.out_h, ladder_lock_active());
+                                    scene, out, out_min, min_w, q_set, q_out_h, ladder_lock_active());
 }
 
 // ---- barriers and copies ----------------------------------------------------------------------------------------------------
@@ -1718,14 +1753,8 @@ TexGpu* tex_gpu_attachment(Texture* t) {
 TexGpu* tex_gpu_scaled(Texture* t, float scale) { return tex_or_null(t, scale); }
 
 bool ladder_lock_active() {
-    static const bool on = [] {
-        if (nxrt::gfx::tuning().game_handles_render_quality.load(std::memory_order_relaxed)) return false;   // the game module sizes the 3D pass
-        const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(nxrt::config_get_str("upscale", "render_quality", "").c_str());
-        const bool lock = m ? m->share > 0.0 : nxrt::config_get_bool("upscale", "lock_render_size", false);
-        if (lock) NXLOG_I(kTag, "dynamic-resolution lock on (%s)", m ? "[upscale] render_quality" : "[upscale] lock_render_size");
-        return lock;
-    }();
-    return on;
+    ensure_quality_init();
+    return g_qs_lock_live.load(std::memory_order_acquire);
 }
 
 // Not 1 while any target scales: the callers ask "is scaling on". The ladder lock scales the lower rungs even when both scales are 1, so
@@ -1743,8 +1772,61 @@ float render_scale_live() { return render_scale_now(); }
 float output_scale_live() { return output_scale_now(); }
 
 uint32_t quality_output_height_live() {
-    const QualityScales& q = quality_scales();
-    return (q.set && q.out_h > 0) ? static_cast<uint32_t>(q.out_h) : 0u;
+    ensure_quality_init();
+    if (!g_qs_set_live.load(std::memory_order_acquire)) return 0u;
+    const int h = g_qs_out_h_live.load(std::memory_order_relaxed);
+    return h > 0 ? static_cast<uint32_t>(h) : 0u;
+}
+
+bool render_quality_live_supported_impl() {
+    ensure_quality_init();
+    return g_qs_live_capable.load(std::memory_order_acquire);
+}
+
+bool set_render_quality_live_impl(int out_h, const char* quality_key) {
+    ensure_quality_init();
+    if (!g_qs_live_capable.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(g_qs_mu);
+    const bool has_pend = g_qs_pending.load(std::memory_order_relaxed);
+    const std::string key = (quality_key && *quality_key) ? std::string(quality_key) : (has_pend ? g_qs_pend_key : g_qs_cur_key);
+    const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(key.c_str());
+    if (!m || m->share <= 0.0) return false;
+    const int target_h = (out_h >= 720 && out_h <= 4320) ? out_h : (has_pend ? g_qs_pend_out_h : g_qs_cur_out_h);
+    if (target_h < 720 || target_h > 4320) return false;
+    double scene_d = 1.0, out_d = 1.0;
+    if (!nxrt::render_quality_scales(*m, target_h, &scene_d, &out_d)) return false;
+    g_qs_pend_key = m->key;
+    g_qs_pend_out_h = target_h;
+    g_qs_pend_scene = normalize_scale(static_cast<float>(scene_d));
+    g_qs_pend_out = normalize_scale(static_cast<float>(out_d));
+    g_qs_pend_lock = m->share > 0.0;
+    g_qs_pending.store(true, std::memory_order_release);
+    return true;
+}
+
+void apply_pending_render_quality() {
+    if (!g_qs_pending.exchange(false, std::memory_order_acquire)) return;
+    std::string key;
+    int out_h = 0;
+    float scene = 1.0f, out = 1.0f;
+    bool lock = false;
+    {
+        std::lock_guard<std::mutex> lk(g_qs_mu);
+        key = g_qs_pend_key;
+        out_h = g_qs_pend_out_h;
+        scene = g_qs_pend_scene;
+        out = g_qs_pend_out;
+        lock = g_qs_pend_lock;
+        g_qs_cur_key = key;
+        g_qs_cur_out_h = out_h;
+    }
+    g_qs_scene_live.store(scene, std::memory_order_relaxed);
+    g_qs_out_live.store(out, std::memory_order_relaxed);
+    g_qs_out_h_live.store(out_h, std::memory_order_relaxed);
+    g_qs_lock_live.store(lock, std::memory_order_relaxed);
+    g_qs_set_live.store(true, std::memory_order_release);
+    NXLOG_I(kTag, "live render quality -> %s at a %dp output: scene scale %.3f, output scale %.3f",
+            key.c_str(), out_h, static_cast<double>(scene), static_cast<double>(out));
 }
 
 float tex_scale(Texture* t) {
@@ -1809,22 +1891,28 @@ static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gf
 }
 
 // Remakes the image at another scale (Ryujinx scales a texture when it becomes a render target and blacklists one that cannot be
-// scaled). The content is blitted over when the format allows it (otherwise it starts undefined). Going to 1 is for good. The old image
-// and its views are destroyed after the frames that use them.
-bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
+// scaled). The content is blitted over when the format allows it (otherwise it starts undefined). When `block_future` is true and
+// `to == 1.0f`, going to 1 is for good (storage image / incompatible pass). The old image and its views are destroyed after the
+// frames that use them.
+bool tex_rescale(Texture* t, Frame& f, float to, const char* why, bool block_future) {
     TexGpu* g = tex_or_null(t);
-    if (!g || g->scale == to) return false;
+    if (!g) return false;
+    if (std::fabs(g->scale - to) < 1e-4f) {
+        if (block_future && to == 1.0f) g->scale_blocked = true;
+        return false;
+    }
     if (to != 1.0f && (g->scale_blocked || g->transcoded || is_block_format(g->format))) return false;
     Shape s = shape_of(*t);
     if (to != 1.0f) {
-        s.base.width = static_cast<uint32_t>(std::lround(s.base.width * to));
-        s.base.height = static_cast<uint32_t>(std::lround(s.base.height * to));
+        const uint32_t lim = device().properties().limits.maxImageDimension2D;
+        s.base.width = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(s.base.width * to)), 1u, lim);
+        s.base.height = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(s.base.height * to)), 1u, lim);
     }
     gfx::Image ni;
     std::string err;
     if (device().create_image(make_desc(s, g->format, g->usage, base_flags(s, g->format)), &ni, &err) != VK_SUCCESS) {
         NXLOG_W(kTag, "texture %u: cannot remake it at %ux%u (%s): it keeps scale %.3f", t->id, s.base.width, s.base.height, err.c_str(), g->scale);
-        if (to == 1.0f) g->scale_blocked = true;
+        if (block_future && to == 1.0f) g->scale_blocked = true;
         return false;
     }
     static int logged = 0;
@@ -1832,7 +1920,7 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
         NXLOG_I(kTag, "texture %u: %s %dx%d now rendered at %ux%u (%s)", t->id, g->fmt ? g->fmt->name : "?", t->b.width, t->b.height, s.base.width, s.base.height, why);
     swap_image(t, g, f, s, ni, g->format);
     g->scale = to;
-    if (to == 1.0f) g->scale_blocked = true;
+    if (block_future && to == 1.0f) g->scale_blocked = true;
     return true;
 }
 

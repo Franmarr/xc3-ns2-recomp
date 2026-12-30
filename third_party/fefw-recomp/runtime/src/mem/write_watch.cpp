@@ -103,10 +103,11 @@ uint64_t ww_gap_words() {
     return gap;
 }
 
-// [memory] ww_capture_gap_words (default 256 = 64 MiB, clamped 0..4096): wider gap bridge for capture_poll() on VAMM regions
-// owned exclusively by mirror_capture, collapsing sparse multi-hundred-MiB pools into 1-2 GetWriteWatch syscalls per frame.
+// [memory] ww_capture_gap_words (default 8 = 2 MiB, clamped 0..4096): gap bridge for capture_poll() on VAMM regions.
+// Live Windows GetWriteWatch testing showed 64 MiB (256 words) increased kernel PTE scan time (1.56-2.00 ms vs 1.36-1.68 ms at 16);
+// 8 words (2 MiB) avoids scanning large empty holes while still coalescing nearby dirty allocations.
 uint64_t ww_capture_gap_words() {
-    static const uint64_t gap = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("memory", "ww_capture_gap_words", 256), 0, 4096));
+    static const uint64_t gap = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("memory", "ww_capture_gap_words", 8), 0, 4096));
     return gap;
 }
 

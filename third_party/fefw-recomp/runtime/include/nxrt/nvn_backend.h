@@ -77,6 +77,11 @@ struct DlssLiveInfo {
 };
 DlssLiveInfo dlss_live_info();
 
+// Live 3D render quality switching (DLAA / Quality / Balanced / Performance / Ultra Performance) without restart.
+// out_h: target output height (720..4320), or 0 to keep the active output height.
+bool render_quality_live_supported();
+bool set_render_quality_live(int out_h, const char* quality_key);
+
 // Live device VRAM & pool-copy/capture allocation info (nvn_gpu_pool.cpp) for F1 status UI and periodic logging.
 struct VramLiveInfo {
     uint64_t vram_used_mb = 0;

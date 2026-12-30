@@ -172,21 +172,27 @@ public:
         const sl::ViewportHandle vp(framegen_dlss() ? 1u : 0u);
         sl::FrameToken* frame = static_cast<sl::FrameToken*>(sl_frame_token());
         if (!frame) return fail("slGetNewFrameToken");
-        // The mode: kept while the input size stays in its dynamic range AND matches its scale tier (do not stay stuck in
-        // Performance/Ultra Performance after a 1080p menu/transition frame once gameplay returns to near-native/Quality!).
+        // The mode: kept while the input size stays in its dynamic range AND does not get stuck in Performance/Ultra Performance
+        // after a low-res menu/transition frame. Never bounce Quality -> DLAA on 1:1 frames once a non-native rung has been seen:
+        // Quality's range already covers 100% native input with zero context recreation, whereas bouncing Quality <-> DLAA on XC3's
+        // 9-12 px dynamic-resolution steps (e.g. 2835x1600 <-> 2844x1600 / 3828x2160 <-> 3840x2160) tears down DLSS every ~3 s,
+        // triggering a GPU spike that forces XC3's dynamic resolution down to 50% and causes periodic quality/color flicker.
         const bool same_out = f.out.width == last_out_.width && f.out.height == last_out_.height;
         const bool same_color = f.hdr == last_hdr_ && f.auto_exposure == last_auto_exp_;
         const double r = f.render.width ? static_cast<double>(f.out.width) / static_cast<double>(f.render.width) : 1.0;
         const bool exact_native = f.render.width == f.out.width && f.render.height == f.out.height;
         const bool near_native = exact_native || r < 1.02;   // includes XC3's 3828x2160 -> 3840x2160 rung
-        if (!same_out) native_input_ = false;
+        if (!same_out) {
+            native_input_ = false;
+            non_native_seen_ = false;
+        }
+        if (!exact_native) non_native_seen_ = true;
         const bool first_native = !native_input_ && near_native;
         native_input_ = native_input_ || first_native;
         const bool perf_mode = last_mode_ == sl::DLSSMode::eMaxPerformance || last_mode_ == sl::DLSSMode::eUltraPerformance;
-        // Re-select mode when a wide-range mode (Performance/Balanced) receives a much higher-res frame so 4K native/Quality
-        // gameplay returns to DLAA / UltraQuality / Quality instead of running under Performance forever.
-        const bool mode_stale = (exact_native && last_mode_ != sl::DLSSMode::eDLAA) ||
-                                (perf_mode && r < 1.35) ||
+        // Re-select mode when a wide-range lower tier (Performance / Balanced) receives a much higher-res frame so gameplay
+        // returns to Quality (which spans 50%..100%) instead of staying stuck in Performance forever.
+        const bool mode_stale = (perf_mode && r < 1.35) ||
                                 (last_mode_ == sl::DLSSMode::eBalanced && r < 1.10);
         const uint32_t epoch = g_dlss_preset_epoch.load(std::memory_order_acquire);
         const bool re_preset = epoch != preset_epoch_ || (first_native && perf_mode);
@@ -199,7 +205,7 @@ public:
             preset_epoch_ = epoch;
             sl::DLSSMode m = sl::DLSSMode::eDLAA;
             Range rg{f.out.width, f.out.height, f.out.width, f.out.height};
-            const bool searched = !dlaa_ && (!exact_native || r >= 1.01);
+            const bool searched = !dlaa_ && (!exact_native || non_native_seen_ || r >= 1.01);
             if (searched) {
                 static constexpr struct { sl::DLSSMode m; double scale; } kModes[] = {
                     {sl::DLSSMode::eUltraQuality, 1.3}, {sl::DLSSMode::eMaxQuality, 1.5}, {sl::DLSSMode::eBalanced, 1.0 / 0.58},
@@ -344,7 +350,7 @@ private:
         return false;
     }
     gfx::Device* dev_;
-    bool dlaa_ = false, failed_ = false, native_input_ = false, budget_warned_ = false;
+    bool dlaa_ = false, failed_ = false, native_input_ = false, non_native_seen_ = false, budget_warned_ = false;
     bool unsupported_ = false;   // the last input size was outside every mode's range (see evaluate)
     VkExtent2D unsupported_in_ = {}, unsupported_out_ = {};
     bool last_hdr_ = true, last_auto_exp_ = true;

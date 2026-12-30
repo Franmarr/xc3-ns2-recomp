@@ -637,8 +637,9 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     // [dlss] hdr_input = auto (default) | on | off.
     // DLSS 4.5 second-generation transformer models (Presets M and L) infer in linear/HDR space and draw horizontal
     // black lines when fed colorBuffersHDR = false (the LDR flag XC3 sets because it tone-maps before DLSS).
-    // Matching xc2-ns2-recomp, under "auto" DLSS receives colorBuffersHDR = true + auto_exposure = true so Presets
-    // K, L, M and J work cleanly; FSR 3 keeps the game's LDR flag unless hdr_highlights_kept() promotes highlights.
+    // Under "auto", DLSS receives colorBuffersHDR = true so Presets K, L, M and J work without black lines, while
+    // useAutoExposure stays off on tone-mapped SDR (preExposure = 1.0) to avoid exposure/colour pumping; FSR 3 keeps
+    // the game's LDR flag unless hdr_highlights_kept() promotes highlights.
     static const int dlss_hdr_mode = [] {
         std::string v = config_get_str("dlss", "hdr_input", "auto");
         for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -648,7 +649,7 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     }();
     const bool force_hdr = (dlss_hdr_mode == 1) || (dlss_hdr_mode == 2 && u == Upscaler::Dlss);
     tf.hdr = force_hdr || !game_ldr || extras::hdr_highlights_kept();
-    tf.auto_exposure = force_hdr || !game_ldr || game_auto_exp;
+    tf.auto_exposure = (dlss_hdr_mode == 1) || !game_ldr || game_auto_exp;
     tf.pre_exposure = e.p.pre_exposure > 0.0f ? e.p.pre_exposure : 1.0f;
     tf.frame_ms = frame_ms;
     tf.sharpness = settings().sharpness;
@@ -710,13 +711,13 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     // [gfx] render_scale: the output is a render target in all but name (the game's post passes read it like one), but this evaluation
     // is often its first use, which made it unscaled: the upscaler then wrote 1080p into a 4K post chain. Make it at the attachment
     // scale (and bring an unscaled one up), so the upscaler writes the full output size.
-    if (gpu::tex_gpu_attachment(out) && gpu::tex_scale_wanted(out) != gpu::tex_scale(out))
-        gpu::tex_rescale(out, f, gpu::tex_scale_wanted(out), "the upscaler's output");
+    if (gpu::tex_gpu_attachment(out) && std::fabs(gpu::tex_scale_wanted(out) - gpu::tex_scale(out)) >= 1e-4f)
+        gpu::tex_rescale(out, f, gpu::tex_scale_wanted(out), "the upscaler's output", false);
     // Keep scene inputs in lockstep on the first frame after a live resolution/quality switch even if an auxiliary
     // target was not bound as a render target yet on that frame (ported from xc2-ns2-recomp).
     for (Texture* inp : {color, e->depth.get(), e->motion.get(), e->mask.get()}) {
         if (inp && gpu::tex_gpu(inp) && std::fabs(gpu::tex_scale_wanted(inp) - gpu::tex_scale(inp)) >= 1e-4f)
-            gpu::tex_rescale(inp, f, gpu::tex_scale_wanted(inp), "the upscaler's input");
+            gpu::tex_rescale(inp, f, gpu::tex_scale_wanted(inp), "the upscaler's input", false);
     }
     if (extras::hdr_highlights_kept()) gpu::tex_promote_float(out, f, "the upscaler's output");   // the tone map's highlights above 1
     if (!gpu::tex_gpu(color) || !gpu::tex_gpu(out) || gpu::tex_is_depth(out)) {

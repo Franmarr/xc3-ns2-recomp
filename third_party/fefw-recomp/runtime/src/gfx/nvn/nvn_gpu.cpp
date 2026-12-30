@@ -1804,6 +1804,14 @@ GameViewportInfo scaled_game_viewport_info() {
     return scale_viewport_info(gvi, be::gpu::render_scale_live(), out_sc, q_h, out_min);
 }
 
+bool set_render_quality_live(int out_h, const char* quality_key) {
+    return be::gpu::set_render_quality_live_impl(out_h, quality_key);
+}
+
+bool render_quality_live_supported() {
+    return be::gpu::render_quality_live_supported_impl();
+}
+
 BackendStats backend_stats() {
     BackendStats s;
     if (!be::gpu::active()) return s;
