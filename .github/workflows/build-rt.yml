@@ -1,0 +1,188 @@
+name: Build xc3_rt DLL
+
+on:
+  workflow_dispatch:
+    inputs:
+      no_cache:
+        description: 'Skip dependency caches for a clean build'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'third_party/fefw-recomp/runtime/**'
+      - 'third_party/fefw-recomp/tools/textures/**'
+      - 'xc3/**'
+      - '.github/workflows/build-rt.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-rt-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-xc3-rt:
+    name: Build xc3_rt.dll (Windows x64)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Activate MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja and inspect toolchain
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          clang-cl --version
+          cmake --version
+          ninja --version
+
+      - name: Compute dependency cache keys
+        id: cache-keys
+        shell: pwsh
+        run: |
+          $vcpkgRev = 'unknown'
+          if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path $env:VCPKG_INSTALLATION_ROOT)) {
+            $rev = git -C $env:VCPKG_INSTALLATION_ROOT rev-parse --short=12 HEAD 2>$null
+            if ($LASTEXITCODE -eq 0 -and $rev) { $vcpkgRev = $rev.Trim() }
+          }
+          $msvcVer = if ($env:VCToolsVersion) { $env:VCToolsVersion.Trim() } else { 'unknown' }
+          $vcpkgKey = "vcpkg-$($env:RUNNER_OS)-x64-static-vpx-vorbis-$vcpkgRev-$msvcVer"
+          "vcpkg_key=$vcpkgKey" >> $env:GITHUB_OUTPUT
+
+      - name: Cache vcpkg ports
+        if: inputs.no_cache != true
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\installed
+          key: ${{ steps.cache-keys.outputs.vcpkg_key }}
+
+      - name: Cache FetchContent sources
+        if: inputs.no_cache != true
+        uses: actions/cache@v4
+        with:
+          path: third_party/fefw-recomp/build/runtime-gfx/_deps
+          key: fetchcontent-runtime-gfx-${{ runner.os }}-${{ hashFiles('third_party/fefw-recomp/runtime/cmake/gfx_deps.cmake') }}
+
+      - name: Cache ASTC encoder source
+        if: inputs.no_cache != true
+        uses: actions/cache@v4
+        with:
+          path: third_party/fefw-recomp/tools/textures/third_party/astc-encoder
+          key: astc-encoder-5.7.0-${{ runner.os }}
+
+      - name: Install vcpkg static ports (libvpx, libvorbis)
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install libvpx:x64-windows-static libvorbis:x64-windows-static --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Fetch ASTC encoder 5.7.0 (for ASTC->BC7 transcoder)
+        shell: pwsh
+        run: |
+          $astcDir = Join-Path $env:GITHUB_WORKSPACE 'third_party/fefw-recomp/tools/textures/third_party/astc-encoder'
+          if (-not (Test-Path (Join-Path $astcDir 'Source/astcenc.h'))) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $astcDir) | Out-Null
+            git clone --depth 1 --branch 5.7.0 https://github.com/ARM-software/astc-encoder.git $astcDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Download FFmpeg shared SDK (hardware movie decoder)
+        id: ffmpeg
+        shell: pwsh
+        run: |
+          $ffRoot = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-shared.zip'
+          New-Item -ItemType Directory -Force -Path $ffRoot | Out-Null
+          $url = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip'
+          curl.exe -fsSL -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download FFmpeg from $url" }
+          Expand-Archive -Path $zip -DestinationPath $ffRoot -Force
+          $sdk = Get-ChildItem -Path $ffRoot -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'include\libavcodec\avcodec.h') } | Select-Object -First 1
+          if (-not $sdk) { throw 'FFmpeg SDK layout not found after extraction' }
+          $sdkPath = $sdk.FullName.Replace('\', '/')
+          Write-Host "FFmpeg SDK: $sdkPath"
+          "dir=$sdkPath" >> $env:GITHUB_OUTPUT
+
+      - name: Configure xc3_rt (release DLL)
+        shell: pwsh
+        run: |
+          $deps = "${{ github.workspace }}/third_party/fefw-recomp/build/runtime-gfx/_deps" -replace '\\','/'
+          $ffDir = "${{ steps.ffmpeg.outputs.dir }}"
+          $stamp = (git describe --tags --always --dirty 2>$null | Select-Object -First 1)
+          if (-not $stamp) { $stamp = 'unknown' }
+          $stamp = $stamp.Trim()
+          Write-Host "Build stamp: $stamp"
+          cmake -S "$env:GITHUB_WORKSPACE/xc3/release" -B "$env:GITHUB_WORKSPACE/build/xc3-rt" -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=clang-cl `
+            -DCMAKE_CXX_COMPILER=clang-cl `
+            "-DXC3_BUILD_STAMP=$stamp" `
+            -DNXRT_ASTC2BC7=ON `
+            "-DFETCHCONTENT_BASE_DIR=$deps" `
+            "-DNXRT_VORBIS_ROOT=C:/vcpkg/installed/x64-windows-static" `
+            "-DNXRT_LIBVPX_ROOT=C:/vcpkg/installed/x64-windows-static" `
+            "-DNXRT_FFMPEG_DIR=$ffDir"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build xc3_rt.dll
+        shell: pwsh
+        run: |
+          cmake --build "$env:GITHUB_WORKSPACE/build/xc3-rt" --target xc3_rt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage downloadable artifact
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE 'build/artifact'
+          $build = Join-Path $env:GITHUB_WORKSPACE 'build/xc3-rt'
+          $ffBin = Join-Path "${{ steps.ffmpeg.outputs.dir }}" 'bin'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          foreach ($f in @('xc3_rt.dll', 'xc3_rt.map', 'xc3_rt.lib')) {
+            $src = Join-Path $build $f
+            if (-not (Test-Path $src)) { throw "Missing build output: $src" }
+            Copy-Item -LiteralPath $src -Destination $out -Force
+          }
+
+          # Bundle matching FFmpeg shared DLLs so xc3_rt.dll always loads with the exact SONAME it linked against.
+          $ffDlls = Get-ChildItem -Path $ffBin -Filter '*.dll' -File | Where-Object {
+            $_.Name -match '^(avcodec|avformat|avutil|swresample|swscale)-.*\.dll$'
+          }
+          foreach ($d in $ffDlls) {
+            Copy-Item -LiteralPath $d.FullName -Destination $out -Force
+          }
+
+          $sha = (git rev-parse --short HEAD).Trim()
+          @"
+          xc3_rt build ($sha)
+          ===================
+          How to install into your existing XC3 package folder (e.g. E:\Games\XC3-package-dist-0.0.4):
+          1. Close the game and launcher completely.
+          2. Copy xc3_rt.dll, xc3_rt.map, and the FFmpeg DLLs (avcodec-*.dll, avutil-*.dll, swresample-*.dll, etc.)
+             into the root of your game folder (replacing the existing files).
+          3. Also copy xc3_rt.dll, xc3_rt.map, xc3_rt.lib, and the FFmpeg DLLs into app\runtime\ so Setup/Launcher
+             keeps the updated runtime if you ever re-run Setup.
+          "@ | Set-Content -LiteralPath (Join-Path $out 'INSTALL-NOTE.txt') -Encoding utf8
+
+          Get-ChildItem $out | Format-Table Name, Length -AutoSize
+          "### Built xc3_rt.dll ($sha)" >> $env:GITHUB_STEP_SUMMARY
+          Get-ChildItem $out | ForEach-Object { "- ``$($_.Name)`` ($([math]::Round($_.Length / 1MB, 2)) MB)" } >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload xc3_rt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xc3-rt-windows-x64
+          path: build/artifact/
+          retention-days: 30
