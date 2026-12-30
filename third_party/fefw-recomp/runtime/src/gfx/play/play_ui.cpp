@@ -1347,6 +1347,52 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         mark(p);
     }
 
+    if (const GameDefaults* gd = game_defaults(); gd && gd->choices && gd->choice_count > 0) {
+        bool any_standalone = false;
+        for (unsigned i = 0; i < gd->choice_count; ++i) {
+            const GameChoice& c = gd->choices[i];
+            if (c.id && c.section && c.key && !c.parent_key && c.options && c.option_count > 0) {
+                any_standalone = true;
+                break;
+            }
+        }
+        if (any_standalone) {
+            card_group("LOD 与视距 (实时生效)", "LOD & Draw Distance (Live)");
+            for (unsigned i = 0; i < gd->choice_count; ++i) {
+                const GameChoice& c = gd->choices[i];
+                if (!c.id || !c.section || !c.key || c.parent_key || !c.options || c.option_count == 0) continue;
+                const std::string cur = config_get_str(c.section, c.key, c.options[0].value ? c.options[0].value : "");
+                int idx = 0;
+                for (unsigned k = 0; k < c.option_count; ++k) {
+                    if (c.options[k].value && cur == c.options[k].value) {
+                        idx = static_cast<int>(k);
+                        break;
+                    }
+                }
+                std::vector<const char*> zh(c.option_count), en(c.option_count);
+                for (unsigned k = 0; k < c.option_count; ++k) {
+                    const GameChoiceOption& o = c.options[k];
+                    zh[k] = o.label_zh ? o.label_zh : (o.value ? o.value : "");
+                    en[k] = o.label_en ? o.label_en : zh[k];
+                }
+                const char* lzh = c.label_zh ? c.label_zh : c.key;
+                const char* len = c.label_en ? c.label_en : lzh;
+                const char* dzh = c.desc_zh ? c.desc_zh : "";
+                const char* den = c.desc_en ? c.desc_en : dzh;
+                if (card_choice(c.id, lzh, len, dzh, den, &idx, zh.data(), en.data(), static_cast<int>(c.option_count), false, true)) {
+                    const char* v = c.options[idx].value ? c.options[idx].value : "";
+                    std::string err;
+                    if (!config_write(c.section, c.key, v, &err)) {
+                        set_notice(p, std::string(tr("无法写入 ", "Could not save ")) + c.key + ": " + err, true);
+                    } else {
+                        if (c.on_change) c.on_change();
+                        set_notice(p, std::string(tr(lzh, len)) + ": " + tr(zh[idx], en[idx]), false);
+                    }
+                }
+            }
+        }
+    }
+
     card_group("后处理窗口缩放锐化 (可选)", "Post-Present Spatial Upscale (Optional)");
     {
         int sidx = 0;
@@ -1806,6 +1852,47 @@ void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
                         set_notice(p, std::string(tr(lzh, len)) + (val ? tr(" 已开启", " on") : tr(" 已关闭", " off")), false);
                     }
                 }
+            }
+            if (val && gd->choices && gd->choice_count > 0) {
+                bool indented = false;
+                for (unsigned ci = 0; ci < gd->choice_count; ++ci) {
+                    const GameChoice& c = gd->choices[ci];
+                    if (!c.id || !c.section || !c.key || !c.parent_key || !c.options || c.option_count == 0) continue;
+                    if (std::strcmp(c.section, t.section) != 0 || std::strcmp(c.parent_key, t.key) != 0) continue;
+                    if (!indented) {
+                        ImGui::Indent(px(22.0f));
+                        indented = true;
+                    }
+                    const std::string cur = config_get_str(c.section, c.key, c.options[0].value ? c.options[0].value : "");
+                    int idx = 0;
+                    for (unsigned k = 0; k < c.option_count; ++k) {
+                        if (c.options[k].value && cur == c.options[k].value) {
+                            idx = static_cast<int>(k);
+                            break;
+                        }
+                    }
+                    std::vector<const char*> zh(c.option_count), en(c.option_count);
+                    for (unsigned k = 0; k < c.option_count; ++k) {
+                        const GameChoiceOption& o = c.options[k];
+                        zh[k] = o.label_zh ? o.label_zh : (o.value ? o.value : "");
+                        en[k] = o.label_en ? o.label_en : zh[k];
+                    }
+                    const char* clzh = c.label_zh ? c.label_zh : c.key;
+                    const char* clen = c.label_en ? c.label_en : clzh;
+                    const char* cdzh = c.desc_zh ? c.desc_zh : "";
+                    const char* cden = c.desc_en ? c.desc_en : cdzh;
+                    if (card_choice(c.id, clzh, clen, cdzh, cden, &idx, zh.data(), en.data(), static_cast<int>(c.option_count), false, true)) {
+                        const char* v = c.options[idx].value ? c.options[idx].value : "";
+                        std::string err;
+                        if (!config_write(c.section, c.key, v, &err)) {
+                            set_notice(p, std::string(tr("无法写入 ", "Could not save ")) + c.key + ": " + err, true);
+                        } else {
+                            if (c.on_change) c.on_change();
+                            set_notice(p, std::string(tr(clzh, clen)) + ": " + tr(zh[idx], en[idx]), false);
+                        }
+                    }
+                }
+                if (indented) ImGui::Unindent(px(22.0f));
             }
         }
     };
