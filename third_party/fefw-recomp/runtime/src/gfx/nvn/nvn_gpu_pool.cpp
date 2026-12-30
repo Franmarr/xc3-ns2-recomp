@@ -1686,6 +1686,7 @@ bool cap_at_submit() {
     return on;
 }
 constexpr uint64_t kArenaBytes = 8ull << 20;
+constexpr size_t kArenaFreeMax = 12;     // 12 * 8 MiB = 96 MiB (steady state uses 2-6 arenas; avoids retaining 512 MiB after 4K cutscenes/loads)
 struct CapArena { gfx::Buffer buf; uint64_t used = 0; };
 std::mutex g_arena_mu;
 std::vector<CapArena*> g_arena_free;     // g_arena_mu: kArenaBytes arenas no submission uses any more
@@ -1705,7 +1706,7 @@ CapArena* arena_get(uint64_t need) {
 void arena_put(CapArena* a) {
     if (a->buf.size == kArenaBytes && !device().device_lost()) {
         std::lock_guard<std::mutex> lk(g_arena_mu);
-        if (g_arena_free.size() < 64) { g_arena_free.push_back(a); return; }
+        if (g_arena_free.size() < kArenaFreeMax) { g_arena_free.push_back(a); return; }
     }
     device().destroy_buffer(a->buf);
     delete a;

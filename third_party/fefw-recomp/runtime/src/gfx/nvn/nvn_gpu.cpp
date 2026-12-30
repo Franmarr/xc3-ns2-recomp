@@ -47,8 +47,8 @@ constexpr uint32_t kSlots = 72;                  // about six frames of submissi
                                                  // the GPU for a submission of a recent frame and the CPU cannot get frames ahead. 36 wrapped on XC3 NS2's
                                                  // heavy frames (texture streaming): slot.acquire waited 22 ms for the GPU in the middle of a replay
 constexpr uint32_t kGpMax = 8192;      // GPU pass profiler: timestamps per submission
-constexpr VkDeviceSize kUploadBytes = 16ull << 20;  // per slot; larger uploads get their own staging buffer (made and freed per submission: the
-                                                    // replay-time snapshots of [nvn] mirror_cpu_snapshot / snapshot_instances need 10-25 MiB a frame)
+constexpr VkDeviceSize kUploadBytes = 16ull << 20;  // per upload chunk; borrowed on demand from g->upload_pool instead of pinning 72 * 16 MiB = 1.125 GiB across idle slots
+constexpr size_t kUploadPoolMax = 8;                // reusable 16 MiB chunks kept warm in g->upload_pool (128 MiB max; steady state uses 2-4)
 
 // Live-count gauges of this file (leak monitor, nxrt/gauge.h).
 nxrt::GaugeCounter g_gauge_deferred("nvn.deferred_destroy");     // closures waiting for their submission to finish (defer_destroy, Frame::defer)
@@ -125,7 +125,6 @@ struct Gpu {
     std::vector<gfx::Buffer> upload_pool;   // render-thread pool of reusable kUploadBytes chunks (eliminates per-frame vkAllocateMemory/vkFreeMemory)
     VkQueryPool qpool = VK_NULL_HANDLE;   // frame trace: two timestamps per slot
     VkQueryPool gpool = VK_NULL_HANDLE;   // GPU pass profiler ([prof] gpu_passes): kGpMax timestamps per slot
-    uint32_t next_slot = 0;
     Counters ctr;
 
     // render thread
@@ -192,6 +191,16 @@ void drain_pending_destroy() {
     for (auto& fn : pend) g->deferred.push_back({s, std::move(fn)});
 }
 
+void return_upload_chunk(gfx::Buffer& b, bool lost) {
+    if (!b.buffer) return;
+    if (!lost && g->upload_pool.size() < kUploadPoolMax) {
+        g->upload_pool.push_back(b);
+        b = {};
+    } else {
+        g->dev->destroy_buffer(b);
+    }
+}
+
 void retire(int64_t budget_ns = 0) {
     drain_pending_destroy();
     const bool lost = g->dev->device_lost();
@@ -211,16 +220,16 @@ void retire(int64_t budget_ns = 0) {
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() >= budget_ns)
             break;
     }
-    // Reclaim completed slots' upload_overflow and extra staging buffers immediately (~2 frames) instead of waiting 72 slots (~2s)
-    // for the ring to wrap, preventing multi-GB host-visible memory accumulation during map switches.
-    constexpr size_t kUploadPoolMax = 8;
+    // Reclaim completed slots' upload, upload_overflow, and extra staging buffers immediately (~2 frames) instead of
+    // retaining 72 * 16 MiB = 1.125 GiB across idle slots.
     for (Slot& s : g->slots) {
         if (!s.serial || s.serial > done) continue;
+        if (s.upload.buffer) {
+            return_upload_chunk(s.upload, lost);
+            s.upload_off = 0;
+        }
         if (!s.upload_overflow.empty()) {
-            for (auto& b : s.upload_overflow) {
-                if (!lost && g->upload_pool.size() < kUploadPoolMax) g->upload_pool.push_back(b);
-                else g->dev->destroy_buffer(b);
-            }
+            for (auto& b : s.upload_overflow) return_upload_chunk(b, lost);
             s.upload_overflow.clear();
             s.overflow_off = 0;
         }
@@ -312,9 +321,6 @@ bool create_slot(Slot& s) {
     ai.commandBufferCount = 1;
     if (vkAllocateCommandBuffers(d.device(), &ai, &s.cb) != VK_SUCCESS) return false;
     vk_gauge_command_buffers().add(1);
-    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-    if (d.create_buffer(kUploadBytes, usage, gfx::MemoryUse::Upload, &s.upload, "nvn upload") != VK_SUCCESS) return false;
     return true;
 }
 
@@ -449,8 +455,25 @@ void wait_serial_blocking(uint64_t serial) {
 
 Slot& acquire_slot() {
     NXFT_MIN("slot.acquire", 20000);
-    Slot& s = g->slots[g->next_slot];
-    g->next_slot = (g->next_slot + 1) % kSlots;
+    // Prefer the lowest-index completed slot so steady-state gameplay (1 submit/frame, 1-3 frames in flight) reuses
+    // slots 0..3 instead of round-robin cycling through all 72 slots and allocating 72 giant VkDescriptorPools + cold
+    // VkCommandPools. If all 72 slots are genuinely in flight, wait on the oldest submission (smallest serial).
+    const uint64_t done = g->dev->device_lost() ? UINT64_MAX : read_completed();
+    Slot* picked = nullptr;
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        Slot& cand = g->slots[i];
+        if (cand.serial == 0 || cand.serial <= done) {
+            picked = &cand;
+            break;
+        }
+    }
+    if (!picked) {
+        picked = &g->slots[0];
+        for (uint32_t i = 1; i < kSlots; ++i) {
+            if (g->slots[i].serial < picked->serial) picked = &g->slots[i];
+        }
+    }
+    Slot& s = *picked;
     {
         nxrt::HitchTimer ht(nxrt::kHpRenderGpuWait);
         wait_serial_blocking(s.serial);
@@ -518,11 +541,8 @@ Slot& acquire_slot() {
     s.dpool_cur = 0;
     s.upload_off = 0;
     s.overflow_off = 0;
-    constexpr size_t kUploadPoolMax = 8;
-    for (auto& b : s.upload_overflow) {
-        if (g->upload_pool.size() < kUploadPoolMax) g->upload_pool.push_back(b);
-        else g->dev->destroy_buffer(b);
-    }
+    const bool lost = g->dev->device_lost();
+    for (auto& b : s.upload_overflow) return_upload_chunk(b, lost);
     s.upload_overflow.clear();
     for (auto& b : s.extra) g->dev->destroy_buffer(b);
     s.extra.clear();
@@ -559,13 +579,37 @@ uint64_t staging_overflow_count() { return g_staging_overflows.load(std::memory_
 UploadAlloc Frame::upload(VkDeviceSize size, VkDeviceSize align) {
     Slot& s = *static_cast<Slot*>(slot);
     if (align == 0) align = 16;
-    VkDeviceSize off = (s.upload_off + align - 1) & ~(align - 1);
-    if (off + size <= kUploadBytes) {
-        s.upload_off = off + size;
+    if (s.upload.buffer != VK_NULL_HANDLE) {
+        const VkDeviceSize off = (s.upload_off + align - 1) & ~(align - 1);
+        if (off + size <= kUploadBytes) {
+            s.upload_off = off + size;
+            UploadAlloc a;
+            a.buffer = s.upload.buffer;
+            a.offset = off;
+            a.ptr = static_cast<uint8_t*>(s.upload.mapped) + off;
+            a.size = size;
+            return a;
+        }
+    } else if (size <= kUploadBytes) {
+        gfx::Buffer chunk;
+        if (g->upload_pool.empty()) retire();   // reclaim any just-finished slots before allocating a new 16 MiB chunk
+        if (!g->upload_pool.empty()) {
+            chunk = g->upload_pool.back();
+            g->upload_pool.pop_back();
+        } else {
+            const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+            if (g->dev->create_buffer(kUploadBytes, usage, gfx::MemoryUse::Upload, &chunk, "nvn upload") != VK_SUCCESS) {
+                NXLOG_E(kTag, "upload buffer of %llu bytes failed", static_cast<unsigned long long>(kUploadBytes));
+                return {};
+            }
+        }
+        s.upload = chunk;
+        s.upload_off = size;
         UploadAlloc a;
-        a.buffer = s.upload.buffer;
-        a.offset = off;
-        a.ptr = static_cast<uint8_t*>(s.upload.mapped) + off;
+        a.buffer = chunk.buffer;
+        a.offset = 0;
+        a.ptr = static_cast<uint8_t*>(chunk.mapped);
         a.size = size;
         return a;
     }
