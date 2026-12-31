@@ -87,6 +87,7 @@ $need = @(
 foreach ($f in $need) { if (-not (Test-Path $f)) { throw "missing $f (build it first: docs\BUILD.md, then tools\build\build.ps1)" } }
 
 $obj = Join-Path $bd 'xc3_boot.obj'
+$objGrass = Join-Path $bd 'xc3_grass.obj'
 $objOpus = Join-Path $bd 'opus301.obj'
 $objAudio = Join-Path $bd 'audio301.obj'
 $objNoop = Join-Path $bd 'xc3_noop_features.obj'
@@ -127,6 +128,9 @@ if ($Defines) { foreach ($d in $Defines.Split(' ')) { if ($d) { $defArgs += "/D$
 & clang-cl.exe /nologo /std:c++20 /O2 /MT /c (Join-Path $root 'src\xc3_boot.cpp') "/Fo$obj" @defArgs `
     "/I$nxinc" "/I$rt\runtime\include" "/I$rt\runtime\games" "/I$rt\runtime\src\gfx\play" "/I$volk" "/I$vkinc" "/I$vma" "/I$sdlinc"
 if ($LASTEXITCODE -ne 0) { throw 'compile failed: xc3_boot.cpp' }
+& clang-cl.exe /nologo /std:c++20 /O2 /MT /c (Join-Path $root 'src\xc3_grass.cpp') "/Fo$objGrass" @defArgs `
+    "/I$nxinc" "/I$rt\runtime\include" "/I$rt\runtime\games" "/I$rt\runtime\src\gfx\play" "/I$volk" "/I$vkinc" "/I$vma" "/I$sdlinc"
+if ($LASTEXITCODE -ne 0) { throw 'compile failed: xc3_grass.cpp' }
 & clang-cl.exe /nologo /std:c++20 /O2 /MT /c (Join-Path $root 'src\opus301.cpp') "/Fo$objOpus" @defArgs `
     "/I$nxinc" "/I$rt\runtime\include" "/I$rt\runtime\games" "/I$volk" "/I$vkinc" "/I$vma" "/I$sdlinc"
 if ($LASTEXITCODE -ne 0) { throw 'compile failed: opus301.cpp' }
@@ -191,7 +195,7 @@ $exe = Join-Path $bd 'xc3_boot.exe'
 # backtrace instead of printing bare offsets. Without it a dump says "xc3_boot+0x8383d" and nothing else - and the PDB of this
 # exe is 492 MB and only exists for the MSVC release build, never for this one (2026-11-22).
 $mapFile = Join-Path $bd 'xc3_boot.map'
-& clang-cl.exe /nologo /MT "/Fe:$exe" $obj $objOpus $objAudio $objNoop $objPrompts @iconRes `
+& clang-cl.exe /nologo /MT "/Fe:$exe" $obj $objGrass $objOpus $objAudio $objNoop $objPrompts @iconRes `
     "$gfxDir\nxrt_gfx.lib" "$gfxDir\nxrt.lib" "$game\nxrt_game_xc3ns2_core.lib" "$game\nxrt_game_xc3ns2_data.lib" `
     $mainlib (Join-Path $libdir 'sdk.lib') `
     (Join-Path $libdir 'subsdk0.lib') (Join-Path $libdir 'rtld.lib') @extraLibs @vpxLibs @vorbisLibs @ffLibs `

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -1345,6 +1346,54 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                     "Reduces redundant barriers for slightly higher speed; turn off if driver artifacts appear.",
                     &d.fewer_gpu_waits, true)) {
         mark(p);
+    }
+
+    if (const GameDefaults* gd = game_defaults(); gd && gd->choices && gd->choice_count > 0) {
+        for (unsigned ci = 0; ci < gd->choice_count; ++ci) {
+            const GameChoice& ch = gd->choices[ci];
+            if (!ch.id || !ch.section || !ch.key || !ch.options || ch.option_count == 0) continue;
+            if (ch.group && std::strcmp(ch.group, "graphics") != 0) continue;
+            const std::string cur = config_get_str(ch.section, ch.key, ch.default_val ? ch.default_val : ch.options[0].value);
+            int idx = 0;
+            bool matched = false;
+            for (unsigned oi = 0; oi < ch.option_count; ++oi) {
+                if (ch.options[oi].value && cur == ch.options[oi].value) {
+                    idx = static_cast<int>(oi);
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                const double cur_num = std::atof(cur.c_str());
+                for (unsigned oi = 0; oi < ch.option_count; ++oi) {
+                    if (ch.options[oi].value && std::fabs(cur_num - std::atof(ch.options[oi].value)) < 1e-3) {
+                        idx = static_cast<int>(oi);
+                        break;
+                    }
+                }
+            }
+            std::vector<const char*> lzh, len;
+            lzh.reserve(ch.option_count);
+            len.reserve(ch.option_count);
+            for (unsigned oi = 0; oi < ch.option_count; ++oi) {
+                const char* oz = ch.options[oi].label_zh ? ch.options[oi].label_zh : cstr(ch.options[oi].value);
+                lzh.push_back(oz);
+                len.push_back(ch.options[oi].label_en ? ch.options[oi].label_en : oz);
+            }
+            const char* rzh = ch.label_zh ? ch.label_zh : ch.key;
+            const char* ren = ch.label_en ? ch.label_en : rzh;
+            if (card_choice(ch.id, rzh, ren, cstr(ch.desc_zh), ch.desc_en ? ch.desc_en : cstr(ch.desc_zh),
+                            &idx, lzh.data(), len.data(), static_cast<int>(ch.option_count), false, true)) {
+                const char* val = ch.options[idx].value ? ch.options[idx].value : "";
+                std::string err;
+                if (!config_write(ch.section, ch.key, val, &err)) {
+                    set_notice(p, std::string(tr("无法写入 ", "Could not save ")) + ch.key + ": " + err, true);
+                } else {
+                    if (ch.on_change) ch.on_change();
+                    set_notice(p, std::string(tr(rzh, ren)) + ": " + tr(lzh[idx], len[idx]), false);
+                }
+            }
+        }
     }
 
     card_group("后处理窗口缩放锐化 (可选)", "Post-Present Spatial Upscale (Optional)");
