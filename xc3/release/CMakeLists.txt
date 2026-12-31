@@ -67,7 +67,6 @@ message(STATUS "nxrt: libvorbis ${NXRT_VORBIS_LIB} (movie audio)")
 
 add_library(xc3_rt SHARED
     "${XC3_ROOT}/xc3/src/xc3_boot.cpp"
-    "${XC3_ROOT}/xc3/src/xc3_grass.cpp"
     "${XC3_ROOT}/xc3/src/opus301.cpp"
     "${XC3_ROOT}/xc3/src/audio301.cpp"
     "${XC3_ROOT}/xc3/src/xc3_noop_features.cpp"
