@@ -168,8 +168,8 @@ public:
         if (unsupported_ && f.render.width == unsupported_in_.width && f.render.height == unsupported_in_.height && f.out.width == unsupported_out_.width &&
             f.out.height == unsupported_out_.height)
             return false;
-        // DLSS-G consumes viewport 0 at present; keep SR tags/constants separate.
-        const sl::ViewportHandle vp(framegen_dlss() ? 1u : 0u);
+        // DLSS-G consumes viewport 0 at present; keep SR tags/constants separate whenever Streamline loaded DLSS-G.
+        const sl::ViewportHandle vp(streamline_framegen_available() ? 1u : 0u);
         sl::FrameToken* frame = static_cast<sl::FrameToken*>(sl_frame_token());
         if (!frame) return fail("slGetNewFrameToken");
         // The mode: kept while the input size stays in its dynamic range AND does not get stuck in Performance/Ultra Performance
@@ -427,11 +427,15 @@ PFN_vkGetInstanceProcAddr streamline_preinit() {
     plugin_dir = dir;
     paths[0] = plugin_dir.c_str();
     static const sl::Feature features[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
-    bool fg = framegen_dlss();
-    if (fg && !(exists(dir + L"sl.dlss_g.dll") && exists(dir + L"sl.reflex.dll") && exists(dir + L"sl.pcl.dll") && exists(dir + L"nvngx_dlssg.dll")))
-    {
+    // Preload DLSS-G + Reflex + PCL whenever Streamline starts (unless FSR 3 FG was chosen) and all 4 DLLs exist,
+    // so the player can toggle DLSS Frame Generation ON/OFF live (F7 / F1 > Graphics) without restarting.
+    // streamline_check_framegen() cleanly unloads DLSS-G if the GPU or Windows HAGS does not support it.
+    const bool fg_requested = framegen_dlss();
+    const bool fg_dlls = exists(dir + L"sl.dlss_g.dll") && exists(dir + L"sl.reflex.dll") &&
+                         exists(dir + L"sl.pcl.dll") && exists(dir + L"nvngx_dlssg.dll");
+    bool fg = (framegen_mode() != 3) && fg_dlls;
+    if (fg_requested && !fg_dlls) {
         NXLOG_W(kTag, "DLSS-G off: required frame generation DLLs missing in %s; using ordinary presentation", narrow(dir).c_str());
-        fg = false;
     }
     sl::Preferences pref;
     pref.showConsole = false;
@@ -469,9 +473,13 @@ void streamline_check_framegen(VkPhysicalDevice physical) {
     ai.vkPhysicalDevice = reinterpret_cast<void*>(physical);
     const sl::Result r = s.supported(sl::kFeatureDLSS_G, ai);
     if (r == sl::Result::eOk) return;
-    NXLOG_W(kTag, "DLSS-G unavailable (slIsFeatureSupported %d)%s: using ordinary presentation", static_cast<int>(r),
-            r == sl::Result::eErrorOSDisabledHWS ? "; enable Windows hardware-accelerated GPU scheduling (HAGS) and restart Windows" :
-            "; check GPU/driver, Windows HAGS and Streamline logs");
+    if (framegen_dlss()) {
+        NXLOG_W(kTag, "DLSS-G unavailable (slIsFeatureSupported %d)%s: using ordinary presentation", static_cast<int>(r),
+                r == sl::Result::eErrorOSDisabledHWS ? "; enable Windows hardware-accelerated GPU scheduling (HAGS) and restart Windows" :
+                "; check GPU/driver, Windows HAGS and Streamline logs");
+    } else {
+        NXLOG_I(kTag, "DLSS-G standby unavailable on this system (slIsFeatureSupported %d); live FG toggle disabled", static_cast<int>(r));
+    }
     auto unload = reinterpret_cast<PFun_slSetFeatureLoaded*>(streamline_proc("slSetFeatureLoaded"));
     auto is_loaded = reinterpret_cast<PFun_slIsFeatureLoaded*>(streamline_proc("slIsFeatureLoaded"));
     bool loaded = true;

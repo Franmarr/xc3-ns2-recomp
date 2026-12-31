@@ -33,6 +33,7 @@
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
 #include "nxrt/config.h"
+#include "nxrt/extras.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
@@ -671,7 +672,7 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
 // [dlss] frame_gen: the frame's depth and motion (the SDK input images; made here when the built-in upscaler ran) go to frame generation.
 void feed_framegen(Frame& f, NetGpu& n, const extras::TaauPrepFrame& prep, VkExtent2D in, const float jitter[2], bool reset, bool depth_inverted,
                    bool prepared) {
-    if (!extras::framegen_requested()) return;
+    if (!extras::framegen_live_enabled()) return;
     if (!prepared) {
         extras::Taau* t = extras::Taau::get(device());
         if (!t || !ensure(n, n.sdk[0], in, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss sdk colour") || !ensure(n, n.sdk[1], in, VK_FORMAT_R32_SFLOAT, "dlss sdk depth") ||

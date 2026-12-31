@@ -174,4 +174,10 @@ bool hdr_mode_native();
 // Resolves the numbers the settings leave at 0 ("auto") against what the display reports.
 void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_peak_nits, float display_sdr_white_nits, float* paper, float* peak);
 
+// Live Frame Generation toggle (F7 / F1 > Graphics): switches DLSS-G (or FSR 3 when started in FSR 3) on/off without restart.
+bool framegen_live_enabled();
+bool framegen_live_can_toggle(const char* mode);      // mode: "0" | "off" | "dlss" | "1" | "fsr3" | "3"
+bool set_framegen_live(bool on);
+bool toggle_framegen_live(bool* out_on = nullptr);    // returns false when no live FG backend is available
+
 }  // namespace nxrt::extras

@@ -396,6 +396,8 @@ void revert_to_saved(UiHost& host, Page& p) {
     p.edit = host.settings();
     p.edit.fps = host.settings().fps;
     extras::set_picture_live(p.edit.extras.picture);
+    if (extras::framegen_live_can_toggle(p.edit.game3d.frame_gen.c_str()))
+        extras::set_framegen_live(p.edit.game3d.frame_gen != "0");
     refresh_out_text(p);
     p.dirty = false;
     set_notice(p, tr("已放弃未保存的修改", "Changes discarded"), false);
@@ -406,6 +408,8 @@ void load_factory(UiHost& host, Page& p) {
     p.edit = host.factory();
     p.edit.fps = host.settings().fps;
     extras::set_picture_live(p.edit.extras.picture);
+    if (extras::framegen_live_can_toggle(p.edit.game3d.frame_gen.c_str()))
+        extras::set_framegen_live(p.edit.game3d.frame_gen != "0");
     refresh_out_text(p);
     mark(p);
     set_notice(p, tr("已载入默认配置，点击「应用并保存」生效", "Factory defaults loaded; click Apply & Save"), false);
@@ -1328,19 +1332,23 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                           &g3d.sharpness, 0.0, 1.0, 0.05, "%.2f", false, true)) {
             mark(p);
         }
-        {   // [dlss] frame_gen: hooks the swapchain at start-up, so it saves to nxrt.ini and takes effect on restart
-            static constexpr const char* kFgKeys[] = {"0", "fsr3", "dlss"};
-            static constexpr const char* kFgZh[] = {"关闭", "FSR 3 (AMD / 全显卡)", "DLSS (RTX 40+)"};
-            static constexpr const char* kFgEn[] = {"Off", "FSR 3 (AMD / All GPUs)", "DLSS (RTX 40+)"};
+        {   // [dlss] frame_gen: switches Off <-> DLSS live when Streamline DLSS-G is available (or Off <-> FSR 3 when started in FSR 3);
+            // switching to a different FG backend saves to nxrt.ini and takes effect on restart.
+            static constexpr const char* kFgKeys[] = {"0", "dlss", "fsr3"};
+            static constexpr const char* kFgZh[] = {"关闭", "DLSS (RTX 40+)", "FSR 3 (AMD / 全显卡)"};
+            static constexpr const char* kFgEn[] = {"Off", "DLSS (RTX 40+)", "FSR 3 (AMD / All GPUs)"};
             int fgi = 0;
             for (int i = 0; i < 3; ++i)
                 if (g3d.frame_gen == kFgKeys[i]) fgi = i;
+            const bool fg_live = extras::framegen_live_can_toggle(g3d.frame_gen.c_str());
             if (card_choice("dlss_fg", "帧生成 (Frame Generation)", "Frame Generation",
-                            "通过插帧将显示帧率翻倍（自动启用无 HUD 捕获以保持界面清晰）。FSR 3 需 upscalers/fsr3/amd_fidelityfx_vk.dll；DLSS 需 RTX 40+ 及 Streamline 文件。建议关闭垂直同步。重启后生效。",
+                            "通过插帧将显示帧率翻倍（自动启用无 HUD 捕获以保持界面清晰）。DLSS (RTX 40+) 与关闭之间可实时切换（游戏中也可随时按 F7 开关），点「应用并保存」写入 nxrt.ini；切换 FSR 3 需重启生效。建议关闭垂直同步。",
                             "Doubles displayed frame rate via optical-flow frame interpolation (HUD-less capture is enabled automatically so UI stays sharp). "
-                            "FSR 3 needs upscalers/fsr3/amd_fidelityfx_vk.dll; DLSS needs an RTX 40+ GPU and Streamline DLLs. Keep VSync off. Takes effect after a restart.",
-                            &fgi, kFgZh, kFgEn, 3, true)) {
+                            "Switches live between Off and DLSS (RTX 40+) without restarting (or press F7 anytime in-game); Apply & Save persists to nxrt.ini. Switching to FSR 3 needs a restart. Keep VSync off.",
+                            &fgi, kFgZh, kFgEn, 3, !fg_live, fg_live)) {
                 g3d.frame_gen = kFgKeys[fgi];
+                if (extras::framegen_live_can_toggle(g3d.frame_gen.c_str()))
+                    extras::set_framegen_live(g3d.frame_gen != "0");
                 mark(p);
             }
         }
@@ -2124,6 +2132,9 @@ void tab_overlay(UiHost& host, const LiveStatus& live, Page& p, float bottom_h) 
     card_button("hk_f1", "打开 / 关闭系统设置菜单", "Toggle settings menu",
                 "随时唤出或隐藏本设置菜单；菜单打开期间自动屏蔽游戏内按键输入，防止误操作。手柄按 - + + 也可呼出。",
                 "Opens or closes this menu while blocking game input. Gamepad: Minus + Plus.", "F1 / Esc");
+    card_button("hk_f7", "开关帧生成 (Frame Generation)", "Toggle Frame Generation",
+                "游戏内实时开启或关闭 DLSS / FSR 3 帧生成（无需重启游戏）。",
+                "Instantly toggles DLSS / FSR 3 Frame Generation on or off in-game without restarting.", "F7");
     card_button("hk_f8", "隐藏 / 显示游戏内 HUD", "Toggle in-game HUD",
                 "一键隐藏或恢复 3D 画面上的全部游戏内 HUD，适合配合 F9 / F12 拍无 UI 截图。",
                 "Instantly hides or restores all in-game HUD elements over the 3D scene for clean screenshots.", "F8");
@@ -2218,7 +2229,16 @@ void draw_settings_page(UiHost& host) {
     Page& p = page;
     static int last_frame = -2;
     const int frame = ImGui::GetFrameCount();
-    if (frame != last_frame + 1) g_pane.focus_first = true;
+    if (frame != last_frame + 1) {
+        g_pane.focus_first = true;
+        if (p.loaded && !p.dirty) {
+            if (extras::framegen_live_can_toggle("dlss") && p.edit.game3d.frame_gen != "fsr3") {
+                p.edit.game3d.frame_gen = extras::framegen_live_enabled() ? "dlss" : "0";
+            } else if (extras::framegen_live_can_toggle("fsr3") && p.edit.game3d.frame_gen != "dlss") {
+                p.edit.game3d.frame_gen = extras::framegen_live_enabled() ? "fsr3" : "0";
+            }
+        }
+    }
     last_frame = frame;
     if (!p.loaded) {
         p.edit = host.settings();

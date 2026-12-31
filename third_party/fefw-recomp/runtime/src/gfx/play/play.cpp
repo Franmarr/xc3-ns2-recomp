@@ -470,10 +470,12 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
         std::string err;
         if (!config_write("dlss", "preset", g3d.dlss_preset, &err)) NXLOG_W(kTag, "cannot persist [dlss] preset to nxrt.ini: %s", err.c_str());
     }
-    if (g3d.frame_gen != old_g.frame_gen) {   // [dlss] frame_gen: hooks swapchain at start-up, so it takes effect on restart
+    if (g3d.frame_gen != old_g.frame_gen) {   // [dlss] frame_gen: toggles live on the active FG backend (DLSS-G / FSR 3) and persists to nxrt.ini
+        const bool live = extras::framegen_live_can_toggle(g3d.frame_gen.c_str()) &&
+                          extras::set_framegen_live(g3d.frame_gen != "0");
         std::string err;
         if (!config_write("dlss", "frame_gen", g3d.frame_gen, &err)) NXLOG_W(kTag, "cannot persist [dlss] frame_gen to nxrt.ini: %s", err.c_str());
-        else NXLOG_I(kTag, "frame_gen -> %s saved to nxrt.ini (takes effect on restart)", g3d.frame_gen.c_str());
+        else NXLOG_I(kTag, "frame_gen -> %s saved to nxrt.ini (%s)", g3d.frame_gen.c_str(), live ? "applied live" : "takes effect on restart");
     }
     if (g3d.capture != old_g.capture) {   // [nvn] mirror_capture: decided at start-up (the copies, the frame lead), so it waits for a restart
         std::string err;

@@ -15,6 +15,7 @@ int framegen_mode();
 bool framegen_requested();   // mode != 0
 bool framegen_dlss();        // mode 1 or 2: Streamline is needed
 bool framegen_running();     // the chosen backend works (DLSS-G supported, or the FSR 3 swapchain made)
+bool framegen_live_enabled(); // thread-safe live on/off state (also declared in nxrt/extras.h)
 
 struct FramegenTelemetry {
     bool requested = false;   // [dlss] frame_gen != 0

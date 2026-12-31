@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/extras.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
@@ -46,6 +47,20 @@ int fg_setting() {
     return v;
 }
 bool dlss_fg() { return fg_setting() == 1 || fg_setting() == 2; }
+bool dlss_fg_ready() { return fg_setting() != 3 && streamline_framegen_available(); }
+
+// Live on/off switch (-1 = uninitialized, 0 = off, 1 = on); initialized lazily from [dlss] frame_gen.
+std::atomic<int> g_fg_live{-1};
+
+bool fg_live_on() {
+    int v = g_fg_live.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const int init = (fg_setting() == 1 || fg_setting() == 3) ? 1 : 0;
+        g_fg_live.compare_exchange_strong(v, init, std::memory_order_relaxed);
+        v = g_fg_live.load(std::memory_order_relaxed);
+    }
+    return v != 0;
+}
 
 struct Fns {
     PFun_slGetNewFrameToken* token = nullptr;
@@ -157,7 +172,7 @@ bool base_init() {
     // frame-generation path below.
     s.markers = feature_fn(s, sl::kFeaturePCL, "slPCLSetMarker", s.f.marker);
     if (!s.markers) NXLOG_W(kTag, "slPCLSetMarker not available: DLSS will refuse with 'presentCommon was not observed'");
-    if (!dlss_fg() || !streamline_framegen_available()) return s.base;
+    if (!dlss_fg_ready()) return s.base;
     if (feature_fn(s, sl::kFeatureReflex, "slReflexSetOptions", s.f.reflex_set) && feature_fn(s, sl::kFeatureReflex, "slReflexSleep", s.f.reflex_sleep) &&
         feature_fn(s, sl::kFeatureReflex, "slReflexGetState", s.f.reflex_get)) {
         sl::ReflexOptions ro;
@@ -175,7 +190,7 @@ bool base_init() {
 // and the evaluation describe the same frame.
 bool current_token(State& s, sl::FrameToken*& t) {
     t = nullptr;
-    const sl::Result r = dlss_fg() ? s.f.token(t, &s.index) : s.f.token(t, nullptr);
+    const sl::Result r = dlss_fg_ready() ? s.f.token(t, &s.index) : s.f.token(t, nullptr);
     return r == sl::Result::eOk && t != nullptr;
 }
 
@@ -362,13 +377,49 @@ int framegen_mode() { return fg_setting(); }
 bool framegen_requested() { return fg_setting() != 0; }
 bool framegen_dlss() { return dlss_fg(); }
 bool framegen_running() { return fg_setting() == 3 ? ffx_fg_present_count() > 0 || st().fg : st().fg; }
+bool framegen_live_enabled() {
+    return fg_live_on() && (fg_setting() == 3 ? ffx_fg_wanted() : dlss_fg_ready());
+}
+bool framegen_live_can_toggle(const char* mode) {
+    std::string m = mode ? mode : "0";
+    for (char& c : m) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (m == "0" || m == "off" || m.empty())
+        return dlss_fg_ready() || (fg_setting() == 3 && ffx_fg_wanted()) || !framegen_live_enabled();
+    if (m == "1" || m == "dlss" || m == "dlssg" || m == "on")
+        return dlss_fg_ready();
+    if (m == "3" || m == "fsr3" || m == "fsr")
+        return fg_setting() == 3 && ffx_fg_wanted();
+    return false;
+}
+bool set_framegen_live(bool on) {
+    const bool avail = (fg_setting() == 3 ? ffx_fg_wanted() : dlss_fg_ready());
+    if (on && !avail) return false;
+    const bool prev = fg_live_on();
+    g_fg_live.store(on ? 1 : 0, std::memory_order_relaxed);
+    if (prev != on) {
+        NXLOG_I(kTag, "live toggle -> %s (%s)", on ? "ON" : "OFF", fg_setting() == 3 ? "FSR 3" : "DLSS-G");
+    }
+    return true;
+}
+bool toggle_framegen_live(bool* out_on) {
+    const bool avail = (fg_setting() == 3 ? ffx_fg_wanted() : dlss_fg_ready());
+    if (!avail) {
+        if (out_on) *out_on = false;
+        return false;
+    }
+    const bool next = !fg_live_on();
+    set_framegen_live(next);
+    if (out_on) *out_on = next;
+    return true;
+}
 FramegenTelemetry framegen_telemetry() {
     const TelemetryAtomic& a = tel();
     FramegenTelemetry r;
-    r.mode = fg_setting();
-    r.requested = r.mode != 0;
+    const bool live_on = framegen_live_enabled();
+    r.requested = live_on;
+    r.mode = fg_setting() == 3 ? (live_on ? 3 : 0) : (dlss_fg_ready() ? (live_on ? 1 : 0) : fg_setting());
     r.available = a.available.load(std::memory_order_relaxed);
-    r.active = a.active.load(std::memory_order_relaxed);
+    r.active = live_on && a.active.load(std::memory_order_relaxed);
     r.game_fps = a.game_fps.load(std::memory_order_relaxed);
     r.shown_fps = a.shown_fps.load(std::memory_order_relaxed);
     return r;
@@ -378,7 +429,7 @@ void* sl_frame_token() {
     if (!temporal_dlss_started() || !base_init()) return nullptr;
     State& s = st();
     sl::FrameToken* t = nullptr;
-    if (!dlss_fg()) return s.f.token(t, nullptr) == sl::Result::eOk ? t : nullptr;
+    if (!dlss_fg_ready()) return s.f.token(t, nullptr) == sl::Result::eOk ? t : nullptr;
     if (s.sr_index == s.index) {
         ++s.n_extra_sr;
         ++s.index;
@@ -393,7 +444,7 @@ void* sl_frame_token() {
 void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs& in) {
     State& s = st();
     if (fg_setting() == 3) {
-        if (!ffx_fg_wanted() || !in.depth || !in.motion || !in.size.width || !in.size.height) return;
+        if (!ffx_fg_wanted() || !fg_live_on() || !in.depth || !in.motion || !in.size.width || !in.size.height) return;
         s.dev = static_cast<gfx::Device*>(gfx_device);
         if (s.inputs) {
             ++s.n_extra_inputs;
@@ -416,7 +467,7 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
         }
         return;
     }
-    if (!dlss_fg() || !temporal_dlss_started() || !base_init()) return;
+    if (!dlss_fg_ready() || !fg_live_on() || !temporal_dlss_started() || !base_init()) return;
     if (!fg_init(s, static_cast<gfx::Device*>(gfx_device)) || !in.depth || !in.motion || !in.size.width || !in.size.height) return;
     open_frame(s);
     if (s.inputs) {
@@ -473,10 +524,10 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
 void framegen_hudless(VkCommandBuffer cb, VkImage image, VkImageView view, VkFormat format, VkExtent2D size) {
     State& s = st();
     if (fg_setting() == 3) {
-        if (s.inputs) s.ffx_hudless = image;
+        if (s.inputs && fg_live_on()) s.ffx_hudless = image;
         return;
     }
-    if (!s.fg || !s.inputs || !image) return;
+    if (!s.fg || !s.inputs || !fg_live_on() || !image) return;
     sl::FrameToken* t = nullptr;
     if (s.f.token(t, &s.index) != sl::Result::eOk || !t) return;
     sl::Resource r(sl::ResourceType::eTex2d, reinterpret_cast<void*>(image), nullptr, reinterpret_cast<void*>(view), static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL));
@@ -520,7 +571,7 @@ void ffx_present_begin(State& s, VkCommandBuffer cb, VkExtent2D backbuffer, cons
     FfxFgFrame f = s.ffx;
     f.frame_ms = s.last_present_ns ? static_cast<float>(std::clamp(static_cast<double>(now - s.last_present_ns) * 1e-6, 1.0, 100.0)) : 16.7f;
     s.last_present_ns = now;
-    const bool want = s.inputs && !again;
+    const bool want = s.inputs && !again && fg_live_on();
     s.streak = want ? s.streak + 1 : 0;
     f.enable = want && s.streak >= 2;
     f.inputs = s.inputs;
@@ -551,7 +602,7 @@ void framegen_present_begin(VkCommandBuffer cb, VkExtent2D backbuffer, VkExtent2
     if (s.fg) {
         int32_t rect[4];
         picture_rect(backbuffer, src, crop, keep_aspect, rect);
-        const bool want = s.inputs && !again && fg_setting() == 1 &&
+        const bool want = s.inputs && !again && fg_live_on() &&
                           backbuffer.width >= s.min_dimension && backbuffer.height >= s.min_dimension;
         s.streak = want ? s.streak + 1 : 0;
         const bool on = want && s.streak >= 2;
@@ -643,10 +694,15 @@ void framegen_present_end() {
                 s.hud_n_game = s.hud_n_shown = 0;
             }
         }
-        s.n_on += s.on ? 1 : 0;
-        ++s.n_game;
-        s.n_shown += shown;
-        report(s);
+        if (s.on || fg_live_on()) {
+            s.n_on += s.on ? 1 : 0;
+            ++s.n_game;
+            s.n_shown += shown;
+            report(s);
+        } else {
+            s.t0 = 0;
+            s.n_game = s.n_shown = s.n_on = s.n_extra_inputs = s.n_extra_sr = 0;
+        }
     }
     for (size_t i = 0; i < s.retired.size();) {
         if (s.index - s.retired[i].first > 8) {

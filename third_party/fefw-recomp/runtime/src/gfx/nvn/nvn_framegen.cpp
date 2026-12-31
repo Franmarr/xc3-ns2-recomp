@@ -28,9 +28,8 @@ State& st() {
 }  // namespace
 
 bool fg_hudless_on() {
-    static const bool v = extras::framegen_requested() &&
-                          config_get_bool("dlss", "frame_gen_hudless", nxrt::game::info().frame_gen_hudless_default);
-    return v;
+    static const bool allow = config_get_bool("dlss", "frame_gen_hudless", nxrt::game::info().frame_gen_hudless_default);
+    return allow && extras::framegen_live_enabled();
 }
 
 void fg_note_eval() {

@@ -27,6 +27,7 @@
 #include "nxrt/render_quality.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/fiber.h"
+#include "nxrt/extras.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/gauge.h"
 #include "nxrt/hooks.h"
@@ -700,6 +701,17 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             if (f8 && !f8_was_down) xc3::voice::toggle_mock_combat_mode();
             f8_was_down = f8;
         } else {
+            static bool f7_fg_was_down = false;
+            const bool f7_fg = down(VK_F7) || tapped(VK_F7);
+            if (f7_fg && !f7_fg_was_down) {
+                bool fg_on = false;
+                if (nxrt::extras::toggle_framegen_live(&fg_on)) {
+                    NXLOG_I("input", "F7: Frame Generation %s (live)", fg_on ? "ON" : "OFF");
+                } else {
+                    NXLOG_I("input", "F7: live Frame Generation toggle unavailable (requires RTX 40+ Streamline DLSS-G or FSR 3 FG)");
+                }
+            }
+            f7_fg_was_down = f7_fg;
             static bool f8_hud_was_down = false;
             const bool f8_hud = down(VK_F8) || tapped(VK_F8);
             if (f8_hud && !f8_hud_was_down) {
