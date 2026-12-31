@@ -57,7 +57,6 @@
 #include <vector>
 
 #include "xc3ns2/xc3ns2_game.h"
-#include "xc3_lod.h"
 #include "xc3_modules.h"
 #include "xc3_nav_overlay.h"
 #include "xc3_party_overlay.h"
@@ -250,9 +249,6 @@ static const nxrt::play::GameDefaults& xc3_play_defaults() {
         g.vocabulary = &xc3_vocabulary();
         g.changes = kXc3Changes;
         g.change_count = static_cast<unsigned>(sizeof kXc3Changes / sizeof kXc3Changes[0]);
-        unsigned lod_choice_count = 0;
-        g.choices = xc3::lod::f1_choices(&lod_choice_count);
-        g.choice_count = lod_choice_count;
         return g;
     }();
     return d;
@@ -3983,7 +3979,6 @@ int main(int argc, char **argv) {
     arm_xc3_nvn_defaults();
     arm_engine_scale(main_base);
     arm_xc3_render_sync_sleep(main_base);
-    xc3::lod::arm_xc3_lod(main_base);
     if (!xc3_main_sites_enabled()) {
         NXLOG_W("boot", "XC3 main-relative hooks and probes are NOT armed (XC1 DE main differs; set XC3_ARM_XC3_MAIN_SITES to force)");
     } else {   // closed after the XC3_TRACE_LAUNCHER block below; body left unindented to keep the diff against XC3 readable
