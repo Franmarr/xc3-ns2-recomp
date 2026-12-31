@@ -46,6 +46,12 @@ void backend_trace_frames(int count);   // trace the next `count` presented fram
 // Updates keep-aspect letterboxing live on the presenting thread (also initialized from BackendDesc::keep_aspect).
 void set_keep_aspect(bool on);
 
+// Live in-game HUD hide toggle (F8): presents the pre-UI scene snapshot (nvn_hudless) when a 3D scene is drawn,
+// leaving pure-2D menus/movies and the runtime's F1 overlay visible. Zero overhead when off.
+void set_hide_hud(bool on);
+bool hide_hud();
+bool toggle_hide_hud();
+
 // Reports the game's live 3D scene render resolution and base/UI output resolution.
 // When apply_present_crop is true and base_w/base_h are smaller than the NVN window texture,
 // presentation automatically crops to (0, 0, base_w, base_h) so native 1080p/1440p fills the screen.

@@ -23,12 +23,16 @@ VkFormat hudless_copy_format(VkFormat tex_fmt, bool scene_hdr);   // copy image 
 // The first ask of a frame drops a copy made before it, so frame generation always gets the first blended draw after its evaluation.
 void hudless_want_this_frame();
 void hudless_want_every_frame(bool on);
+void hudless_set_hide_hud(bool on);   // thread-safe live toggle (F8 / F1 Overlay)
+bool hudless_hide_hud();
+bool hudless_toggle_hide_hud();
 
 // replay, before a draw into colour target t (blended: blending on target 0): true = call hudless_capture now, with no pass open
 bool hudless_candidate(Texture* t, bool blended);
 bool hudless_is_window_texture(Texture* t);
 void hudless_note_scene_drawn();
 bool hudless_scene_drawn_this_frame();
+bool hudless_scene_drawn_for_present(bool again);
 bool hudless_pillarbox_cleared();
 void hudless_mark_pillarbox_cleared();
 void hudless_capture(Frame& f, Texture* t);

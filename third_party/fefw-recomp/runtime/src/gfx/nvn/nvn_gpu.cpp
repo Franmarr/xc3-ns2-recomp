@@ -34,6 +34,7 @@
 #include "nxrt/lowlat.h"
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_hudless.h"
 #include "nvn_impl.h"
 #include "nvn_pipeline.h"
 #include "nvn_present_pass.h"
@@ -1783,6 +1784,18 @@ void backend_trace_frames(int count) {
 
 void set_keep_aspect(bool on) {
     be::gpu::set_keep_aspect_live(on);
+}
+
+void set_hide_hud(bool on) {
+    be::gpu::hudless_set_hide_hud(on);
+}
+
+bool hide_hud() {
+    return be::gpu::hudless_hide_hud();
+}
+
+bool toggle_hide_hud() {
+    return be::gpu::hudless_toggle_hide_hud();
 }
 
 namespace {

@@ -2,6 +2,7 @@
 // The scene without the UI (nvn_hudless.h).
 #include "nvn_hudless.h"
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,7 @@ struct State {
     bool frame_failed = false;         // a capture failed this frame: no other draw of it is copied
     bool failed = false;               // the copy image could not be made: no more captures for want_always
     bool scene_drawn = false;          // true once the 3D scene upscaler wrote the window target this frame
+    bool last_scene_drawn = false;     // scene_drawn of the last non-repeated present (for again == true repeats)
     bool pillarbox_cleared = false;    // true once left/right ultrawide strips were cleared this frame
     uint64_t captures = 0;
 };
@@ -30,6 +32,8 @@ State& st() {
     static State s;
     return s;
 }
+
+std::atomic<bool> g_hide_hud{false};
 
 VkFormat unorm_of(VkFormat f) {
     switch (f) {
@@ -80,6 +84,7 @@ bool TrackedImage::ensure(VkExtent2D e, VkFormat fmt, VkImageUsageFlags usage, c
 }
 
 void TrackedImage::to(VkCommandBuffer cb, VkImageLayout l) {
+    if (layout == l) return;
     image_barrier(cb, img.image, layout, l, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
     layout = l;
 }
@@ -97,15 +102,27 @@ void hudless_want_this_frame() {
 }
 
 void hudless_want_every_frame(bool on) { st().want_always = on; }
+void hudless_set_hide_hud(bool on) { g_hide_hud.store(on, std::memory_order_relaxed); }
+bool hudless_hide_hud() { return g_hide_hud.load(std::memory_order_relaxed); }
+bool hudless_toggle_hide_hud() {
+    bool cur = g_hide_hud.load(std::memory_order_relaxed);
+    while (!g_hide_hud.compare_exchange_weak(cur, !cur, std::memory_order_relaxed)) {}
+    return !cur;
+}
 
 bool hudless_candidate(Texture* t, bool blended) {
     const State& s = st();
-    return blended && (s.want_frame || (s.want_always && !s.failed)) && !s.frame_failed && !s.captured && t && is_window_texture(s, t);
+    const bool hide = s.scene_drawn && g_hide_hud.load(std::memory_order_relaxed);
+    return blended && (s.want_frame || ((s.want_always || hide) && !s.failed)) && !s.frame_failed && !s.captured && t && is_window_texture(s, t);
 }
 
 bool hudless_is_window_texture(Texture* t) { return is_window_texture(st(), t); }
 void hudless_note_scene_drawn() { st().scene_drawn = true; }
 bool hudless_scene_drawn_this_frame() { return st().scene_drawn; }
+bool hudless_scene_drawn_for_present(bool again) {
+    const State& s = st();
+    return again ? s.last_scene_drawn : s.scene_drawn;
+}
 bool hudless_pillarbox_cleared() { return st().pillarbox_cleared; }
 void hudless_mark_pillarbox_cleared() { st().pillarbox_cleared = true; }
 
@@ -155,6 +172,7 @@ void hudless_end_present(Window* w, bool again) {
     }
     if (s.captured && !again) s.cur ^= 1u;   // keep the copy just presented while the next frame fills the other one
     if (!again) {
+        s.last_scene_drawn = s.scene_drawn;
         s.scene_drawn = false;
         s.pillarbox_cleared = false;
     }
@@ -168,6 +186,7 @@ void hudless_shutdown() {
     for (TrackedImage& c : s.copy)
         if (c.img.image) device().destroy_image(c.img);
     s = State();
+    g_hide_hud.store(false, std::memory_order_relaxed);
 }
 
 }  // namespace nxrt::nvn::be::gpu
