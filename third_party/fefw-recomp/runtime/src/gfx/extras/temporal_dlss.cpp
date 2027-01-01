@@ -190,10 +190,11 @@ public:
         const bool first_native = !native_input_ && near_native;
         native_input_ = native_input_ || first_native;
         const bool perf_mode = last_mode_ == sl::DLSSMode::eMaxPerformance || last_mode_ == sl::DLSSMode::eUltraPerformance;
-        // Re-select mode when a wide-range lower tier (Performance / Balanced) receives a much higher-res frame so gameplay
-        // returns to Quality (which spans 50%..100%) instead of staying stuck in Performance forever.
-        const bool mode_stale = (perf_mode && r < 1.35) ||
-                                (last_mode_ == sl::DLSSMode::eBalanced && r < 1.10);
+        // Re-select mode when a wide-range lower tier (Performance / Balanced) receives a higher-res frame (e.g. live
+        // Performance -> Quality / Balanced -> Quality switches in F1, or returning from a 1080p menu to 1440p/2160p
+        // gameplay) so DLSS does not stay stuck in Performance mode with Preset L on a Quality input (which draws black lines).
+        const bool mode_stale = (perf_mode && r < 1.75) ||
+                                (last_mode_ == sl::DLSSMode::eBalanced && r < 1.55);
         const uint32_t epoch = g_dlss_preset_epoch.load(std::memory_order_acquire);
         const bool re_preset = epoch != preset_epoch_ || (first_native && perf_mode);
         if (re_preset && !mode_stale && last_mode_ != sl::DLSSMode::eCount && same_out && same_color && in_range(range_, f.render)) {   // [dlss] preset changed live, or the first native input

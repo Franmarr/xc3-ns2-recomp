@@ -96,9 +96,9 @@ struct State {
     bool on = false;
     int32_t rect[4] = {};
     VkExtent2D bb = {};
-    VkExtent2D cur_in_size = {};
-    VkExtent2D active_in_size = {};
-    // Four slots cover all in-flight frames plus Streamline's async DLSS-G reader without risk of overwriting a live pair.
+    // One slot per frame that can be in flight, plus the one being recorded: with two slots a frame whose depth and motion the GPU
+    // had not finished reading could have them overwritten by the next one. [gfx] frames_in_flight is 1..3, so the count is 3 by
+    // default and 4 when it is 3 (the extra pair of images is only allocated if that slot is actually used).
     static constexpr uint32_t kMaxSlots = 4;
     Pair pair[kMaxSlots];
     uint32_t cur = 0;
@@ -285,33 +285,18 @@ sl::Resource resource(const gfx::Image& i) {
     return r;
 }
 
-// Always use all 4 ring slots so Streamline's async DLSS-G queue can never race with frame N+2/N+3 overwriting depth/motion.
+// 3 slots, or 4 when [gfx] frames_in_flight asks for the deepest queue (a slot per in-flight frame plus the one being recorded).
 uint32_t ring_slots() {
-    return State::kMaxSlots;
-}
-
-// Snap near-aspect dynamic-resolution rungs (e.g. XC3's 1120x632 ladder rung -> 2552x1440 / 3828x2160) to the exact
-// presented picture aspect ratio (2560x1440 / 3840x2160) during the existing NEAREST flip blit. DLSS SR stretches those
-// rungs across the full 16:9 frame; matching that exact aspect avoids horizontal right-edge drift and spurious size
-// churn in DLSS-G (2552x1440 <-> 2560x1440) at zero extra GPU cost.
-VkExtent2D aligned_fg_extent(const State& s, VkExtent2D in) {
-    if (!in.width || !in.height) return in;
-    const uint32_t ref_w = (s.rect[2] > 0 && s.rect[3] > 0) ? static_cast<uint32_t>(s.rect[2]) : s.bb.width;
-    const uint32_t ref_h = (s.rect[2] > 0 && s.rect[3] > 0) ? static_cast<uint32_t>(s.rect[3]) : s.bb.height;
-    if (ref_w < 64 || ref_h < 64) return in;
-    const uint32_t ideal_w = static_cast<uint32_t>(std::lround(static_cast<double>(in.height) * static_cast<double>(ref_w) / static_cast<double>(ref_h)));
-    const uint32_t diff = ideal_w > in.width ? ideal_w - in.width : in.width - ideal_w;
-    if (ideal_w >= 64 && static_cast<uint64_t>(diff) * 50u <= static_cast<uint64_t>(ideal_w))
-        return VkExtent2D{ideal_w, in.height};
-    return in;
+    static const uint32_t n = std::clamp<int64_t>(nxrt::config_get_int("gfx", "frames_in_flight", 2), 1, 3) >= 3 ? 4u : 3u;
+    return n;
 }
 
 // The frame's depth and motion into the next pair of our images, flipped to the backbuffer's orientation when asked. Null: not made.
-Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in, VkExtent2D dst) {
+Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in) {
     Pair& p = s.pair[s.cur];
     s.cur = (s.cur + 1u) % ring_slots();
-    const bool fresh = !p.depth.image || p.depth.extent.width != dst.width || p.depth.extent.height != dst.height;
-    if (!ensure(s, p.depth, dst, VK_FORMAT_R32_SFLOAT, "framegen depth") || !ensure(s, p.motion, dst, VK_FORMAT_R16G16_SFLOAT, "framegen motion")) return nullptr;
+    const bool fresh = !p.depth.image || p.depth.extent.width != in.size.width || p.depth.extent.height != in.size.height;
+    if (!ensure(s, p.depth, in.size, VK_FORMAT_R32_SFLOAT, "framegen depth") || !ensure(s, p.motion, in.size, VK_FORMAT_R16G16_SFLOAT, "framegen motion")) return nullptr;
     if (fresh) p.init = false;
     VkImageMemoryBarrier2 ib[2] = {};
     for (int i = 0; i < 2; ++i) {
@@ -328,13 +313,12 @@ Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in, VkExte
     }
     barrier(cb, ib, 2);
     p.init = true;
-    const int32_t sw = static_cast<int32_t>(in.size.width), sh = static_cast<int32_t>(in.size.height);
-    const int32_t dw = static_cast<int32_t>(dst.width), dh = static_cast<int32_t>(dst.height);
+    const int32_t w = static_cast<int32_t>(in.size.width), h = static_cast<int32_t>(in.size.height);
     VkImageBlit b = {};
     b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    b.srcOffsets[1] = {sw, sh, 1};
-    b.dstOffsets[0] = {0, in.flip_y ? dh : 0, 0};
-    b.dstOffsets[1] = {dw, in.flip_y ? 0 : dh, 1};
+    b.srcOffsets[1] = {w, h, 1};
+    b.dstOffsets[0] = {0, in.flip_y ? h : 0, 0};
+    b.dstOffsets[1] = {w, in.flip_y ? 0 : h, 1};
     vkCmdBlitImage(cb, in.depth, VK_IMAGE_LAYOUT_GENERAL, p.depth.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
     vkCmdBlitImage(cb, in.motion, VK_IMAGE_LAYOUT_GENERAL, p.motion.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
     barrier(cb, nullptr, 0);
@@ -466,7 +450,7 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
             ++s.n_extra_inputs;
             return;
         }
-        if (Pair* p = copy_inputs(s, cb, in, in.size)) {
+        if (Pair* p = copy_inputs(s, cb, in)) {
             s.ffx = FfxFgFrame();
             s.ffx.depth = p->depth.image;
             s.ffx.motion = p->motion.image;
@@ -490,24 +474,11 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
         ++s.n_extra_inputs;
         return;
     }
-    const VkExtent2D dst = aligned_fg_extent(s, in.size);
-    if (dst.width != in.size.width || dst.height != in.size.height) {
-        static VkExtent2D last_snap_in = {}, last_snap_dst = {};
-        if (in.size.width != last_snap_in.width || in.size.height != last_snap_in.height ||
-            dst.width != last_snap_dst.width || dst.height != last_snap_dst.height) {
-            last_snap_in = in.size;
-            last_snap_dst = dst;
-            NXLOG_I(kTag, "aligned depth/motion extent %ux%u -> %ux%u to match picture aspect",
-                    in.size.width, in.size.height, dst.width, dst.height);
-        }
-    }
-    Pair* p = copy_inputs(s, cb, in, dst);
+    Pair* p = copy_inputs(s, cb, in);
     if (!p) return;
-    const bool size_changed = s.active_in_size.width != 0 &&
-                              (dst.width != s.active_in_size.width || dst.height != s.active_in_size.height);
-    s.cur_in_size = dst;
-    const int32_t w = static_cast<int32_t>(dst.width), h = static_cast<int32_t>(dst.height);
-    const float sx = static_cast<float>(dst.width) / static_cast<float>(in.size.width);
+    const int32_t w = static_cast<int32_t>(in.size.width), h = static_cast<int32_t>(in.size.height);
+
+
 
     sl::FrameToken* t = nullptr;
     if (s.f.token(t, &s.index) != sl::Result::eOk || !t) return;
@@ -516,7 +487,7 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
     sl::float4x4 id;
     for (int i = 0; i < 4; ++i) id.row[i] = sl::float4(i == 0, i == 1, i == 2, i == 3);
     c.cameraViewToClip = c.clipToCameraView = c.clipToLensClip = c.clipToPrevClip = c.prevClipToClip = id;
-    c.jitterOffset = sl::float2(in.jitter_px[0] * sx, in.jitter_px[1] * fy);
+    c.jitterOffset = sl::float2(in.jitter_px[0], in.jitter_px[1] * fy);
     c.mvecScale = sl::float2(1.0f, fy);
     c.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
     c.cameraPos = sl::float3(0.0f, 0.0f, 0.0f);
@@ -530,7 +501,7 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
     c.depthInverted = in.depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
-    c.reset = (in.reset || size_changed) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    c.reset = in.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.motionVectorsJittered = sl::Boolean::eFalse;
     const sl::ViewportHandle vp(0u);
     sl::Result r = s.f.constants(c, *t, vp);
@@ -539,7 +510,7 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
         return;
     }
     sl::Resource dep = resource(p->depth), mv = resource(p->motion);
-    const sl::Extent ext{0, 0, dst.width, dst.height};
+    const sl::Extent ext{0, 0, in.size.width, in.size.height};
     sl::ResourceTag tags[2] = {sl::ResourceTag(&dep, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &ext),
                                sl::ResourceTag(&mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &ext)};
     r = s.f.tag(*t, vp, tags, 2, reinterpret_cast<sl::CommandBuffer*>(cb));
@@ -628,41 +599,25 @@ void framegen_present_begin(VkCommandBuffer cb, VkExtent2D backbuffer, VkExtent2
     if (!temporal_dlss_started() || !base_init()) return;
     State& s = st();
     open_frame(s);   // the PCL markers below are what Streamline needs to accept the DLSS evaluation
-    int32_t rect[4];
-    picture_rect(backbuffer, src, crop, keep_aspect, rect);
     if (s.fg) {
+        int32_t rect[4];
+        picture_rect(backbuffer, src, crop, keep_aspect, rect);
         const bool want = s.inputs && !again && fg_live_on() &&
                           backbuffer.width >= s.min_dimension && backbuffer.height >= s.min_dimension;
         s.streak = want ? s.streak + 1 : 0;
         const bool on = want && s.streak >= 2;
-        const bool in_changed = s.on && s.cur_in_size.width != 0 &&
-                                (s.cur_in_size.width != s.active_in_size.width || s.cur_in_size.height != s.active_in_size.height);
-        const bool moved = backbuffer.width != s.bb.width || backbuffer.height != s.bb.height ||
-                           !std::equal(rect, rect + 4, s.rect) || in_changed;
-        if (in_changed) {
-            NXLOG_I(kTag, "depth/motion size changed %ux%u -> %ux%u: resetting DLSS-G",
-                    s.active_in_size.width, s.active_in_size.height, s.cur_in_size.width, s.cur_in_size.height);
-        }
+        const bool moved = backbuffer.width != s.bb.width || backbuffer.height != s.bb.height || !std::equal(rect, rect + 4, s.rect);
         if (moved && s.on) set_mode(s, false);
         s.bb = backbuffer;
         std::copy(rect, rect + 4, s.rect);
-        if (on && (moved || !s.on)) {
-            set_mode(s, true);
-            s.active_in_size = s.cur_in_size;
-        } else if (!on && s.on) {
-            set_mode(s, false);
-            s.active_in_size = {};
-        }
-        if (s.on && rect[2] > 0 && rect[3] > 0) {   // tag the full rect too, clearing any previous letterbox extent
+        if (on && (moved || !s.on)) set_mode(s, true);
+        else if (!on && s.on) set_mode(s, false);
+        if (s.on) {   // tag the full rect too, clearing any previous letterbox extent
             sl::FrameToken* t = nullptr;
             const sl::Extent sub{static_cast<uint32_t>(rect[1]), static_cast<uint32_t>(rect[0]), static_cast<uint32_t>(rect[2]), static_cast<uint32_t>(rect[3])};
             sl::ResourceTag bt(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &sub);
             if (s.f.token(t, &s.index) == sl::Result::eOk && t) s.f.tag(*t, sl::ViewportHandle(0u), &bt, 1, reinterpret_cast<sl::CommandBuffer*>(cb));
         }
-    } else {
-        // Keep backbuffer/picture rect updated even while FG is standby so the first frame after F7 snaps cleanly.
-        s.bb = backbuffer;
-        std::copy(rect, rect + 4, s.rect);
     }
     if (s.markers) {
         marker(s, sl::PCLMarker::eRenderSubmitEnd);
@@ -760,7 +715,6 @@ void framegen_present_end() {
     ++s.index;
     s.open = false;
     s.inputs = false;
-    s.cur_in_size = {};
     s.ffx = FfxFgFrame();
     s.ffx_hudless = VK_NULL_HANDLE;
     open_frame(s);
@@ -783,9 +737,6 @@ void framegen_swapchain_reset() {
     s.inputs = false;
     s.on = false;
     s.bb = {};
-    std::fill(s.rect, s.rect + 4, 0);
-    s.cur_in_size = {};
-    s.active_in_size = {};
     reset_fg_windows(s);
     publish_hud_state(tel().available.load(std::memory_order_relaxed), false);
 }

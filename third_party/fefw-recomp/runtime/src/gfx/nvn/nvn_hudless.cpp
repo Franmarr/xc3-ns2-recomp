@@ -15,9 +15,8 @@ namespace {
 constexpr const char* kTag = "hudless";
 
 struct State {
-    static constexpr uint32_t kCopySlots = 4;
     std::vector<Texture*> window;      // the textures of the window last presented
-    TrackedImage copy[kCopySlots];
+    TrackedImage copy[2];
     uint32_t cur = 0;                  // the image this frame's copy goes to
     Texture* captured = nullptr;       // this frame's copy is of this texture
     TrackedImage* shown = nullptr;     // the copy the last present used (kept for repeated presents)
@@ -171,7 +170,7 @@ void hudless_end_present(Window* w, bool again) {
         s.window.clear();
         for (const auto& t : w->textures) s.window.push_back(t.get());
     }
-    if (s.captured && !again) s.cur = (s.cur + 1u) % State::kCopySlots;   // keep recent copies untouched while in-flight frames finish
+    if (s.captured && !again) s.cur ^= 1u;   // keep the copy just presented while the next frame fills the other one
     if (!again) {
         s.last_scene_drawn = s.scene_drawn;
         s.scene_drawn = false;

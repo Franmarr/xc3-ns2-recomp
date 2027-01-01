@@ -15,9 +15,8 @@ namespace {
 constexpr const char* kTag = "framegen";
 
 struct State {
-    static constexpr uint32_t kBbSlots = 4;
     bool after_eval = false;
-    TrackedImage bb[kBbSlots];
+    TrackedImage bb[2];
     uint32_t cur = 0;
     uint64_t frames = 0, captured = 0, whole = 0;
 };
@@ -53,7 +52,7 @@ void fg_hudless_present(Texture* presented, Frame& f, VkExtent2D bb, VkFormat bb
     }
     ++s.captured;
     TrackedImage& b = s.bb[s.cur];
-    s.cur = (s.cur + 1u) % State::kBbSlots;
+    s.cur ^= 1u;
     if (!b.ensure(bb, bb_format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                   "framegen hudless"))
         return;
