@@ -259,6 +259,7 @@ void film_trace(const char* what, unsigned long long a = 0, unsigned long long b
 
 // ---- image pools --------------------------------------------------------------------------------------------------------------------
 struct Pool {
+    std::mutex mu;              // serializes place() (worker/guest) against ReadDecoderOutputImage* and diagnostics
     uint16_t w = 0, h = 0;      // the image size the pool was made for (even)
     uint32_t format = 0;        // nn::codec VideoDecoderOutputFormat (2 RGBA, 3/6 NV12 as the player reads it)
     // CalculateDecoderImagePoolBuffer's count is how many images the pool holds, and the player acquires more than one at a
@@ -270,7 +271,17 @@ struct Pool {
     }
     uint32_t count() const { return static_cast<uint32_t>(imgs.size()); }
 };
-Pool* pool_of(uint64_t g) { return g && rd64(g + 8) == kPoolMarker ? reinterpret_cast<Pool*>(rd64(g)) : nullptr; }
+std::mutex g_pool_mu;
+std::map<uint64_t, std::shared_ptr<Pool>> g_pools;
+uint64_t g_next_pool_id = 1;
+
+std::shared_ptr<Pool> pool_of(uint64_t g) {
+    if (!g || rd64(g + 8) != kPoolMarker) return nullptr;
+    const uint64_t id = rd64(g);
+    std::lock_guard<std::mutex> lk(g_pool_mu);
+    auto it = g_pools.find(id);
+    return it == g_pools.end() ? nullptr : it->second;
+}
 
 // ---- decoders -----------------------------------------------------------------------------------------------------------------------
 struct Picture {
@@ -332,7 +343,7 @@ struct Decoder {
         bool eos = false;
     };
     std::array<Slot, 32> slot;
-    std::map<uint32_t, uint64_t> pools;                   // buffer index -> guest pool
+    std::map<uint32_t, std::weak_ptr<Pool>> pools;        // buffer index -> host image pool (non-owning; safe across fini_pool)
     std::deque<uint32_t> fifo;                            // acquirable (register / release), at most 8
     std::deque<uint32_t> pend;                            // released, waiting for a picture
     std::deque<Picture> ready;                            // decoded pictures with no buffer to go into yet
@@ -516,12 +527,13 @@ Picture to_nv12(const vpx_image_t* img, int64_t pts) {
 // kept going made the player skip the picture forward to catch up with it (measured 2026-11-21).
 std::atomic<int64_t> g_film_video_pts{0};
 void place(Pool& pool, uint32_t index, const Picture& p) {
-    pool.w = p.w;
-    pool.h = p.h;
     if (p.pts > g_film_video_pts.load(std::memory_order_relaxed)) {
         g_film_video_pts.store(p.pts, std::memory_order_relaxed);
         movie_adec_video_advanced();
     }
+    std::lock_guard<std::mutex> plk(pool.mu);
+    pool.w = p.w;
+    pool.h = p.h;
     const size_t pw = pool.w, ph = pool.h;
     std::vector<uint8_t>& image = pool.img(index);
     image.assign(pw * ph + pw * ph / 2, 0);
@@ -544,8 +556,9 @@ bool assign(Decoder& d) {
         Picture p = std::move(d.ready.front());
         d.ready.pop_front();
         auto it = d.pools.find(index);
-        if (Pool* pool = it == d.pools.end() ? nullptr : pool_of(it->second)) place(*pool, index, p);
-        else note_error("decoder %u: buffer %u has no image pool", d.id, index);
+        std::shared_ptr<Pool> pool = it == d.pools.end() ? nullptr : it->second.lock();
+        if (pool) place(*pool, index, p);
+        else if (it == d.pools.end()) note_error("decoder %u: buffer %u has no image pool", d.id, index);
         if (index < d.slot.size()) {
             Decoder::Slot& s = d.slot[index];
             s.w = p.w;
@@ -565,15 +578,13 @@ bool assign(Decoder& d) {
         {
             static std::atomic<uint32_t> n{0};
             const uint32_t k = n.fetch_add(1, std::memory_order_relaxed);
-            if (k < 40) {
-                auto it2 = d.pools.find(index);
-                if (Pool* pool = it2 == d.pools.end() ? nullptr : pool_of(it2->second)) {
-                    const std::vector<uint8_t>& im = pool->img(index);
-                    uint64_t h = 1469598103934665603ull;
-                    for (size_t i = 0; i + 64 < im.size(); i += 4096) h = (h ^ im[i]) * 1099511628211ull;
-                    if (k < 40) NXLOG_I("vcodec", "fill %u: buffer %u gen %llu h %016llx", k, index, static_cast<unsigned long long>(d.slot[index].gen),
-                                        static_cast<unsigned long long>(h));
-                }
+            if (k < 40 && pool) {
+                std::lock_guard<std::mutex> plk(pool->mu);
+                const std::vector<uint8_t>& im = pool->img(index);
+                uint64_t h = 1469598103934665603ull;
+                for (size_t i = 0; i + 64 < im.size(); i += 4096) h = (h ^ im[i]) * 1099511628211ull;
+                NXLOG_I("vcodec", "fill %u: buffer %u gen %llu h %016llx", k, index, static_cast<unsigned long long>(d.slot[index].gen),
+                        static_cast<unsigned long long>(h));
             }
         }
         {
@@ -955,7 +966,7 @@ void calc_pool(::Ctx* c) {   // CalculateDecoderImagePoolBuffer(size*, align*, p
 }
 void init_pool(::Ctx* c) {   // InitializeDecoderImagePool(pool, mem, size, pref*, count, mode)
     const uint64_t g = A(0), mem = A(1), size = A(2), pref = A(3);
-    Pool* p = new Pool();
+    auto p = std::make_shared<Pool>();
     if (pref && rd64(pref + 16) == kPrefMarker) {
         std::memcpy(&p->w, reinterpret_cast<const void*>(pref), 2);
         std::memcpy(&p->h, reinterpret_cast<const void*>(pref + 2), 2);
@@ -963,8 +974,6 @@ void init_pool(::Ctx* c) {   // InitializeDecoderImagePool(pool, mem, size, pref
     }
     p->w = static_cast<uint16_t>((p->w + 1) & ~1);
     p->h = static_cast<uint16_t>((p->h + 1) & ~1);
-    wr64(g, reinterpret_cast<uint64_t>(p));
-    wr64(g + 8, kPoolMarker);
     // The client hands us the memory its pool is supposed to live in (mem, size). This runtime keeps the pictures on the host
     // and copies them out on ReadDecoderOutputImage, so nothing here ever writes that memory - but if the game builds its film
     // texture over it, the screen is showing memory nobody updates. Registering the range lets the texture probe say so.
@@ -982,6 +991,14 @@ void init_pool(::Ctx* c) {   // InitializeDecoderImagePool(pool, mem, size, pref
             std::memset(im.data(), 16, n);
         }
     }
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_pool_mu);
+        id = g_next_pool_id++;
+        g_pools[id] = p;
+    }
+    wr64(g, id);
+    wr64(g + 8, kPoolMarker);
     {
         static std::atomic<uint32_t> n{0};
         const uint32_t k = n.fetch_add(1, std::memory_order_relaxed);
@@ -994,15 +1011,27 @@ void init_pool(::Ctx* c) {   // InitializeDecoderImagePool(pool, mem, size, pref
     RET(0);
 }
 void fini_pool(::Ctx* c) {
-    if (Pool* p = pool_of(A(0))) delete p;
-    if (A(0)) { wr64(A(0), 0); wr64(A(0) + 8, 0); }
+    const uint64_t g = A(0);
+    std::shared_ptr<Pool> gone;
+    if (g && rd64(g + 8) == kPoolMarker) {
+        const uint64_t id = rd64(g);
+        std::lock_guard<std::mutex> lk(g_pool_mu);
+        auto it = g_pools.find(id);
+        if (it != g_pools.end()) {
+            gone = std::move(it->second);
+            g_pools.erase(it);
+        }
+    }
+    if (g) { wr64(g, 0); wr64(g + 8, 0); }
+    // `gone` releases outside g_pool_mu; if worker_loop::assign() or ReadDecoderOutputImage* still holds a reference,
+    // the Pool stays alive until that copy completes instead of crashing with 0xC0000005.
     RET(0);
 }
 std::atomic<int64_t> g_last_acquire_ns{0};
 int64_t now_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 void read_nv12(::Ctx* c) {
     const int64_t t0 = now_ns();
-    Pool* p = pool_of(A(0));
+    std::shared_ptr<Pool> p = pool_of(A(0));
     const uint64_t sp = c->x[31];
     const uint32_t x0 = static_cast<uint16_t>(A(2)), y0 = static_cast<uint16_t>(A(3));
     const uint32_t w = static_cast<uint16_t>(A(4)), h = static_cast<uint16_t>(A(5));
@@ -1012,48 +1041,65 @@ void read_nv12(::Ctx* c) {
     const size_t uvstride = rd64(sp + 16), uvsize = rd64(sp + 24);
     s_read++;
     stats_tick();
-    // Every 150 reads a summary of the whole path: on the AMD machine the film sits on its first picture while the decoder
-    // has long finished, and this says whether the player keeps reading (2026-11-21).
-    if (g_log && (s_read % 150) == 0)
-        NXLOG_I("vcodec", "read tick: %llu reads so far, pool image %zux%zu, y0 %u h %u, ystride %zu ysize %zu, uvsize %zu",
-                static_cast<unsigned long long>(s_read.load()), p ? p->w : 0, p ? p->h : 0, y0, h, ystride, ysize, uvsize);
-    if (g_log) {
-        static std::atomic<uint32_t> n{0};
-        if (n.fetch_add(1, std::memory_order_relaxed) < 6)
-            NXLOG_I("vcodec", "ReadDecoderOutputImageNv12(index %u, %ux%u at %u,%u) pool %llx", static_cast<uint32_t>(A(1)), w, h, x0, y0,
-                    (unsigned long long)A(0));
-    }
-    if (g_log) {
-        static std::atomic<uint32_t> uv_n{0};
-        if (uv_n.fetch_add(1, std::memory_order_relaxed) < 300) {
-            const bool have = p && !p->imgs.empty() && !p->imgs[0].empty();
-            const size_t pn = have ? static_cast<size_t>(p->w) * p->h : 0;
-            NXLOG_I("vcodec", "read #%u: uvdst=0x%llx uvstride=%zu uvsize=%zu uv0=%u | pool 0x%llx %zux%zu image %zu uv0 %u",
-                    uv_n.load(), (unsigned long long)uvdst, uvstride, uvsize,
-                    (uvdst && uvsize > 2) ? static_cast<unsigned>(uvdst[0]) : 999u,
-                    (unsigned long long)A(0), p ? p->w : 0, p ? p->h : 0, have ? p->imgs[0].size() : size_t(0),
-                    (have && p->imgs[0].size() > pn) ? p->imgs[0][pn] : 999u);
+    if (!p || !ydst) { RET(0); return; }
+    {
+        std::lock_guard<std::mutex> plk(p->mu);
+        // Every 150 reads a summary of the whole path: on the AMD machine the film sits on its first picture while the decoder
+        // has long finished, and this says whether the player keeps reading (2026-11-21).
+        if (g_log && (s_read % 150) == 0)
+            NXLOG_I("vcodec", "read tick: %llu reads so far, pool image %zux%zu, y0 %u h %u, ystride %zu ysize %zu, uvsize %zu",
+                    static_cast<unsigned long long>(s_read.load()), static_cast<size_t>(p->w), static_cast<size_t>(p->h), y0, h, ystride, ysize, uvsize);
+        if (g_log) {
+            static std::atomic<uint32_t> n{0};
+            if (n.fetch_add(1, std::memory_order_relaxed) < 6)
+                NXLOG_I("vcodec", "ReadDecoderOutputImageNv12(index %u, %ux%u at %u,%u) pool %llx", static_cast<uint32_t>(A(1)), w, h, x0, y0,
+                        (unsigned long long)A(0));
         }
-    }
-    const uint32_t image_index = static_cast<uint32_t>(A(1) & 0xffff);
-    if (!p || p->imgs.empty() || image_index >= p->count() || p->imgs[image_index].empty() || !ydst) { RET(0); return; }
+        if (g_log) {
+            static std::atomic<uint32_t> uv_n{0};
+            if (uv_n.fetch_add(1, std::memory_order_relaxed) < 300) {
+                const bool have = !p->imgs.empty() && !p->imgs[0].empty();
+                const size_t pn = have ? static_cast<size_t>(p->w) * p->h : 0;
+                NXLOG_I("vcodec", "read #%u: uvdst=0x%llx uvstride=%zu uvsize=%zu uv0=%u | pool 0x%llx %zux%zu image %zu uv0 %u",
+                        uv_n.load(), (unsigned long long)uvdst, uvstride, uvsize,
+                        (uvdst && uvsize > 2) ? static_cast<unsigned>(uvdst[0]) : 999u,
+                        (unsigned long long)A(0), static_cast<size_t>(p->w), static_cast<size_t>(p->h), have ? p->imgs[0].size() : size_t(0),
+                        (have && p->imgs[0].size() > pn) ? p->imgs[0][pn] : 999u);
+            }
+        }
+        const uint32_t image_index = static_cast<uint32_t>(A(1) & 0xffff);
+        if (p->imgs.empty() || image_index >= p->count() || p->imgs[image_index].empty()) { RET(0); return; }
 
-    const std::vector<uint8_t>& nv12 = p->imgs[image_index];
-    film_range_note(reinterpret_cast<uint64_t>(ydst), static_cast<uint64_t>(h) * ystride * 3 / 2);
-    // NXRT_FILM_HASH=1: a numeric fingerprint of every read, sampled over the luma plane. Numbers in the log answer "does the
-    // picture the player reads change" without comparing images: same hash twice means the same picture came out (2026-11-21).
-    static const bool read_hash = std::getenv("NXRT_FILM_HASH") != nullptr;
-    const size_t pw = p->w, ph = p->h;
-    const size_t cw = x0 < pw ? std::min<size_t>(w, pw - x0) : 0;
-    for (size_t y = 0; y < h && y0 + y < ph; y++) {
-        if ((y + 1) * ystride > ysize && y * ystride + cw > ysize) break;
-        std::memcpy(ydst + y * ystride, &nv12[(y0 + y) * pw + x0], cw);
-    }
-    if (uvdst)
-        for (size_t y = 0; y < h / 2 && y0 / 2 + y < ph / 2; y++) {
-            if (y * uvstride + cw > uvsize) break;
-            std::memcpy(uvdst + y * uvstride, &nv12[pw * ph + (y0 / 2 + y) * pw + (x0 & ~1u)], cw);
+        const std::vector<uint8_t>& nv12 = p->imgs[image_index];
+        film_range_note(reinterpret_cast<uint64_t>(ydst), static_cast<uint64_t>(h) * ystride * 3 / 2);
+        // NXRT_FILM_HASH=1: a numeric fingerprint of every read, sampled over the luma plane. Numbers in the log answer "does the
+        // picture the player reads change" without comparing images: same hash twice means the same picture came out (2026-11-21).
+        static const bool read_hash = std::getenv("NXRT_FILM_HASH") != nullptr;
+        (void)read_hash;
+        const size_t pw = p->w, ph = p->h;
+        const size_t cw = x0 < pw ? std::min<size_t>(w, pw - x0) : 0;
+        for (size_t y = 0; y < h && y0 + y < ph; y++) {
+            if ((y + 1) * ystride > ysize && y * ystride + cw > ysize) break;
+            std::memcpy(ydst + y * ystride, &nv12[(y0 + y) * pw + x0], cw);
         }
+        if (uvdst)
+            for (size_t y = 0; y < h / 2 && y0 / 2 + y < ph / 2; y++) {
+                if (y * uvstride + cw > uvsize) break;
+                std::memcpy(uvdst + y * uvstride, &nv12[pw * ph + (y0 / 2 + y) * pw + (x0 & ~1u)], cw);
+            }
+        if (g_log) {
+            static std::atomic<uint32_t> stat_n{0};
+            if (stat_n.fetch_add(1, std::memory_order_relaxed) < 4 && !nv12.empty()) {
+                const size_t pn = static_cast<size_t>(p->w) * p->h;
+                uint64_t ysum = 0, uvsum = 0;
+                size_t yn = 0, uvn = 0;
+                for (size_t k = 0; k < pn; k += 4096) { ysum += nv12[k]; yn++; }
+                for (size_t k = pn; k < nv12.size() && uvn < 4096; k += 4096) { uvsum += nv12[k]; uvn++; }
+                NXLOG_I("vcodec", "pool image stats: Y avg %.1f (n=%zu), UV avg %.1f (n=%zu)", yn ? double(ysum) / yn : 0.0, yn,
+                        uvn ? double(uvsum) / uvn : 0.0, uvn);
+            }
+        }
+    }
     // The client's picture is sampled from this memory: no buffer->texture copy ever happens in the film path, so a texture
     // built over these buffers is what reaches the screen. A write through this pointer comes from the host, not from the
     // guest's own store, so the texture write-watch never records it and the overlay keeps showing the first frame. Mark the
@@ -1061,16 +1107,6 @@ void read_nv12(::Ctx* c) {
     nxrt::nvn::be::textures_cpu_wrote(ydst, static_cast<uint64_t>(h) * ystride);
     if (uvdst) nxrt::nvn::be::textures_cpu_wrote(uvdst, static_cast<uint64_t>(h / 2) * uvstride);
     if (g_log) {
-        static std::atomic<uint32_t> stat_n{0};
-        if (stat_n.fetch_add(1, std::memory_order_relaxed) < 4 && p && !p->imgs.empty() && !nv12.empty()) {
-            const size_t pn = static_cast<size_t>(p->w) * p->h;
-            uint64_t ysum = 0, uvsum = 0;
-            size_t yn = 0, uvn = 0;
-            for (size_t k = 0; k < pn; k += 4096) { ysum += nv12[k]; yn++; }
-            for (size_t k = pn; k < nv12.size() && uvn < 4096; k += 4096) { uvsum += nv12[k]; uvn++; }
-            NXLOG_I("vcodec", "pool image stats: Y avg %.1f (n=%zu), UV avg %.1f (n=%zu)", yn ? double(ysum) / yn : 0.0, yn,
-                    uvn ? double(uvsum) / uvn : 0.0, uvn);
-        }
         static std::atomic<uint32_t> n{0};
         const int64_t t1 = now_ns(), since = t0 - g_last_acquire_ns.load(std::memory_order_relaxed);
         if ((since > 40'000'000 || t1 - t0 > 10'000'000) && n.fetch_add(1, std::memory_order_relaxed) < 30)
@@ -1080,28 +1116,32 @@ void read_nv12(::Ctx* c) {
 }
 inline uint8_t clamp8(int v) { return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v); }
 void read_rgba(::Ctx* c) {   // BT.709 limited range
-    Pool* p = pool_of(A(0));
+    std::shared_ptr<Pool> p = pool_of(A(0));
     const uint32_t x0 = static_cast<uint16_t>(A(2)), y0 = static_cast<uint16_t>(A(3));
     const uint32_t w = static_cast<uint16_t>(A(4)), h = static_cast<uint16_t>(A(5));
     uint8_t* dst = reinterpret_cast<uint8_t*>(A(6));
     const size_t stride = A(7), size = rd64(c->x[31]);
     s_read++;
     const uint32_t rgba_index = static_cast<uint32_t>(A(1) & 0xffff);
-    if (!p || p->imgs.empty() || rgba_index >= p->count() || p->imgs[rgba_index].empty() || !dst) { RET(0); return; }
-    const std::vector<uint8_t>& nv12 = p->imgs[rgba_index];
-    const size_t pw = p->w, ph = p->h;
-    for (size_t y = 0; y < h && y0 + y < ph; y++) {
-        if ((y + 1) * stride > size) break;
-        uint8_t* o = dst + y * stride;
-        const uint8_t* yr = &nv12[(y0 + y) * pw];
-        const uint8_t* uvr = &nv12[pw * ph + ((y0 + y) / 2) * pw];
-        for (size_t x = 0; x < w && x0 + x < pw; x++) {
-            const size_t sx = x0 + x;
-            const int Y = (yr[sx] - 16) * 298, U = uvr[sx & ~size_t(1)] - 128, V = uvr[(sx & ~size_t(1)) + 1] - 128;
-            o[4 * x + 0] = clamp8((Y + 459 * V + 128) >> 8);
-            o[4 * x + 1] = clamp8((Y - 55 * U - 136 * V + 128) >> 8);
-            o[4 * x + 2] = clamp8((Y + 541 * U + 128) >> 8);
-            o[4 * x + 3] = 255;
+    if (!p || !dst) { RET(0); return; }
+    {
+        std::lock_guard<std::mutex> plk(p->mu);
+        if (p->imgs.empty() || rgba_index >= p->count() || p->imgs[rgba_index].empty()) { RET(0); return; }
+        const std::vector<uint8_t>& nv12 = p->imgs[rgba_index];
+        const size_t pw = p->w, ph = p->h;
+        for (size_t y = 0; y < h && y0 + y < ph; y++) {
+            if ((y + 1) * stride > size) break;
+            uint8_t* o = dst + y * stride;
+            const uint8_t* yr = &nv12[(y0 + y) * pw];
+            const uint8_t* uvr = &nv12[pw * ph + ((y0 + y) / 2) * pw];
+            for (size_t x = 0; x < w && x0 + x < pw; x++) {
+                const size_t sx = x0 + x;
+                const int Y = (yr[sx] - 16) * 298, U = uvr[sx & ~size_t(1)] - 128, V = uvr[(sx & ~size_t(1)) + 1] - 128;
+                o[4 * x + 0] = clamp8((Y + 459 * V + 128) >> 8);
+                o[4 * x + 1] = clamp8((Y - 55 * U - 136 * V + 128) >> 8);
+                o[4 * x + 2] = clamp8((Y + 541 * U + 128) >> 8);
+                o[4 * x + 3] = 255;
+            }
         }
     }
     // As in read_nv12: a host-side write must be announced or the texture over this buffer is never uploaded again.
@@ -1119,9 +1159,16 @@ void native_image_handle(::Ctx* c) {
     static std::atomic<uint32_t> n{0};
     const uint32_t k = n.fetch_add(1, std::memory_order_relaxed);
     if (k < 64) {
-        Pool* p = pool_of(A(0));
+        uint16_t pw = 0, ph = 0;
+        uint32_t pcnt = 0;
+        if (auto p = pool_of(A(0))) {
+            std::lock_guard<std::mutex> plk(p->mu);
+            pw = p->w;
+            ph = p->h;
+            pcnt = p->count();
+        }
         NXLOG_W("vcodec", "GetDecoderImagePoolNativeImageHandle #%u: pool %llx index %u (%ux%u, %u image(s)) -> 0 (not implemented, CPU reads only)",
-                k, (unsigned long long)A(0), static_cast<uint32_t>(A(1)), p ? p->w : 0, p ? p->h : 0, p ? p->count() : 0);
+                k, (unsigned long long)A(0), static_cast<uint32_t>(A(1)), pw, ph, pcnt);
     }
     RET(0);
 }
@@ -1227,9 +1274,10 @@ void register_buffer(::Ctx* c) {   // (dec, index, pool, u32)
     film_trace("register_buffer", A(1), A(2), A(3));
     auto d = dec_of(A(0));
     if (d) {
+        auto pool = pool_of(A(2));   // resolve outside d->mu so g_pool_mu is never taken under d->mu
         std::lock_guard<std::mutex> lk(d->mu);
         const uint32_t index = static_cast<uint32_t>(A(1));
-        d->pools[index] = A(2);
+        d->pools[index] = pool;
         if (index < d->slot.size()) {
             Decoder::Slot& s = d->slot[index];
             s.reg = true;
@@ -1245,9 +1293,16 @@ void register_buffer(::Ctx* c) {   // (dec, index, pool, u32)
             static std::atomic<uint32_t> rn{0};
             const uint32_t k = rn.fetch_add(1, std::memory_order_relaxed);
             if (k < 64) {
-                Pool* p = pool_of(A(2));
+                uint16_t pw = 0, ph = 0;
+                uint32_t pcnt = 0;
+                if (pool) {
+                    std::lock_guard<std::mutex> plk(pool->mu);
+                    pw = pool->w;
+                    ph = pool->h;
+                    pcnt = pool->count();
+                }
                 NXLOG_I("vcodec", "register #%u: decoder %u buffer %u pool %llx (%ux%u, %u image(s)) | pools %zu fifo %zu pend %zu",
-                        k, d->id, index, (unsigned long long)A(2), p ? p->w : 0, p ? p->h : 0, p ? p->count() : 0,
+                        k, d->id, index, (unsigned long long)A(2), pw, ph, pcnt,
                         d->pools.size(), d->fifo.size(), d->pend.size());
             }
         }
@@ -1461,6 +1516,7 @@ void worker_loop(Decoder& d) {
         lk.unlock();
         decode_one(d);
         lk.lock();
+        if (d.stop) return;
         if (!lowered && !d.ready.empty()) {
             lowered = true;   // the first picture exists: from here on the worker stays out of the player's way
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -1558,6 +1614,8 @@ void acquire_output(::Ctx* c) {   // (u32* index, NativeSyncHandle* fence, dec)
     uint32_t index = 0;
     uint64_t seq = 0;
     bool fences = false;
+    size_t dbg_ready = 0, dbg_pending = 0, dbg_pend = 0, dbg_fifo = 0;
+    uint32_t dbg_pool_cnt = 0;
     if (d) {
         std::unique_lock<std::mutex> lk(d->mu);
         if (d->fifo.empty()) {
@@ -1592,6 +1650,15 @@ void acquire_output(::Ctx* c) {   // (u32* index, NativeSyncHandle* fence, dec)
             // own library expects. It becomes readable once the decoder writes a picture into it (assign fills the slot).
             if (d->slot[index].filled && !d->ready.empty()) assign(*d);
             fences = assign(*d);
+            dbg_ready = d->ready.size();
+            dbg_pending = d->pending.size();
+            dbg_pend = d->pend.size();
+            dbg_fifo = d->fifo.size();
+            auto it = d->pools.find(index);
+            if (auto p = it == d->pools.end() ? nullptr : it->second.lock()) {
+                std::lock_guard<std::mutex> plk(p->mu);
+                dbg_pool_cnt = p->count();
+            }
         }
     }
     g_last_acquire_ns.store(now_ns(), std::memory_order_relaxed);
@@ -1605,8 +1672,8 @@ void acquire_output(::Ctx* c) {   // (u32* index, NativeSyncHandle* fence, dec)
         static std::atomic<uint32_t> n{0};
         if (n.fetch_add(1, std::memory_order_relaxed) < 16)
             NXLOG_I("vcodec", "decoder %u: acquire -> index %u gen %llu (held %zu, pending %zu, pend %zu, fifo %zu, pool %u)",
-                    d->id, index, static_cast<unsigned long long>(seq >> 32), d->ready.size(), d->pending.size(), d->pend.size(),
-                    d->fifo.size(), [&] { auto it = d->pools.find(index); Pool* p = it == d->pools.end() ? nullptr : pool_of(it->second); return p ? p->count() : 0u; }());
+                    d->id, index, static_cast<unsigned long long>(seq >> 32), dbg_ready, dbg_pending, dbg_pend,
+                    dbg_fifo, dbg_pool_cnt);
     }
     if (d) after_change(c, *d, fences);
     RET(0);
